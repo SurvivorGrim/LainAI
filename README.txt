@@ -32,6 +32,9 @@ Chat commands
   /changes (everything Lain changed this session)  /undo [all] (roll back the last request / all)
   /memory (what Lain remembers about you and this computer; /memory d N deletes, /memory + TEXT adds)
   /jobs (background jobs)  /notes (Lain's scratchpad for this conversation)
+  /why (current task: phase, hypotheses, evidence, plan)  /track quick|review|troubleshoot|change
+  /allow (let Lain change things in a read-only phase)  /learned (playbooks, topics, approved lessons)
+  Arrow keys edit the line; up/down recalls earlier messages (history is kept in memory only).
   Multi-line: just paste it (it arrives as one message), end a line with \  or wrap text in """ lines.
   Ctrl+C while a command runs: stops just that command (a live line shows how long it has
     been running and how long since it last printed anything). Then Enter = Lain carries on,
@@ -39,6 +42,14 @@ Chat commands
   Ctrl+C while Lain is thinking/answering = emergency brake: stops the request, turns /auto off.
   The model stays loaded either way - Ctrl+C never unloads it.
   Commands stop by themselves after 2 minutes unless Lain gives them longer (installs, builds).
+
+How tasks run (SysAdmin and Coding)
+  Troubleshooting, changes and reviews run as an engineering process the app controls:
+    investigate (read-only) -> diagnose (competing hypotheses, evidence) -> research (docs, known issues)
+    -> plan (steps with checks + rollback, success criteria) -> YOU APPROVE -> execute -> verify (the app
+    runs the success criteria; roll back if they fail) -> report (re-reads your request first).
+  Changes skip diagnosis; reviews are investigate -> report. Quick questions are answered directly.
+  Tool results get evidence IDs [E7]; what you tell her (U2) outranks her own readings.
 
 How Lain works (every job)
   - Does only what you asked, looks before changing, one change at a time, and checks it worked.

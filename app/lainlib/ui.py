@@ -101,6 +101,38 @@ def title(t):
     out("\033]0;" + t + "\a", end="")
 
 
+def enable_line_editing():
+    """Arrow keys, Home/End, Ctrl+A/E/W and history (up/down) in every prompt. Python's input() only gets these
+    once readline is imported. History stays in memory - nothing is written to disk. (Windows consoles already
+    edit lines natively.)"""
+    if os.name == "nt" or not sys.stdin.isatty():
+        return False
+    try:
+        import builtins
+        import readline
+    except ImportError:
+        return False
+    try:
+        readline.set_history_length(500)
+        readline.set_auto_history(True)
+        if getattr(readline, "backend", "") == "editline" or "libedit" in (readline.__doc__ or ""):
+            readline.parse_and_bind("bind -e")                      # emacs keys: arrows, ^A ^E ^W ^U
+            readline.parse_and_bind("bind ^I rl_complete")
+        else:
+            readline.parse_and_bind("set editing-mode emacs")
+            readline.parse_and_bind("set horizontal-scroll-mode off")
+    except Exception:
+        pass
+    plain_input = builtins.input
+    esc = re.compile(r"(\033\[[0-9;?]*[A-Za-z])")
+
+    def edit_input(prompt=""):
+        # colour codes must be marked invisible, or the cursor lands in the wrong place when you edit
+        return plain_input(esc.sub("\001\\1\002", str(prompt)))
+    builtins.input = edit_input
+    return True
+
+
 _TTY = None     # the terminal's settings when Lain started (echo on, line editing), to put back after commands
 
 

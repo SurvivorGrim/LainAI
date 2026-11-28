@@ -44,6 +44,13 @@ copy unless you unlock it with `/selfedit`.
 
 The app also does things the model can't skip:
 
+- **An engineering process the app controls.** Troubleshooting, changes and reviews run in phases:
+  investigate (read-only, enforced) → diagnose (competing hypotheses, evidence IDs) → research (docs and
+  known issues, personal details removed from queries) → plan (checks, rollback, success criteria) → you
+  approve → execute → verify (the app runs the criteria and offers a rollback) → report. Fresh-context
+  reviews check the diagnosis and the plan.
+- **Learning without retraining:** playbooks from solved problems, topic knowledge with sources, and rules
+  about her own mistakes that you approve.
 - **Change journal and `/undo`.** Every file Lain changes is backed up first. For commands, the undo is
   worked out from the real state before they run. `/changes` lists the changes and `/undo` rolls them back.
 - **Automatic checks** after each edit: Python, JSON, shell, PowerShell, systemd units, sudoers, sshd, fstab, sysctl and more.

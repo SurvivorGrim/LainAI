@@ -5,6 +5,67 @@ The version lives in the `VERSION` file. When `VERSION` on the `main` branch is 
 Lain offers the update at start-up (and in menu `u`), showing the short summary at the top of that
 version's section below.
 
+## 2.0.0 (2026-11-28)
+
+Lain now runs real work as an engineering process the app controls: look first, diagnose with evidence,
+check what others know, plan with a rollback, get your approval, change, verify, learn. The model does the
+thinking inside each step; the app owns the process.
+
+- **Tracks and phases.** Troubleshooting, changes and reviews (SysAdmin and Coding) run in phases:
+  investigate → diagnose → research → plan → you approve → execute → verify → report. Changes skip
+  diagnosis, and reviews are investigate → report. Quick questions are answered directly. A banner shows
+  where she is. `/track` changes how a request is handled, and `/why` shows the phase, hypotheses,
+  evidence and plan.
+- **Look but don't touch, enforced.** In read-only phases, the change tools aren't offered and commands
+  that would change anything are refused, including "tests" that set, load, save or restart things from
+  inline code. `/allow` lifts this for the current task.
+- **Evidence and hypotheses.** Every tool result gets an evidence ID (`[E7]`), and your messages during a
+  task are observations (`U2`) that outrank Lain's own readings. Diagnosis needs 2–4 competing
+  hypotheses, exactly one supported by a test that tells them apart, and the others refuted.
+- **Fresh-context reviews at the gates.** A skeptical review of the diagnosis (does the evidence really
+  support it, could a measurement be wrong, does it contradict what you saw) and a pre-mortem of the plan.
+- **Research.** The `research` tool builds search queries with personal details removed (user/host
+  names, home paths, IP/MAC addresses, serials, e-mail), searches the offline libraries and, when
+  online, the web. It reads the best sources and returns matching known issues with fixes and sources.
+- **Change plans you approve.** Each step has its action, expected effect, check and rollback, plus success
+  criteria decided before anything changes. The plan is checked for completeness and shown with its
+  pre-mortem for your yes/no.
+- **Automatic verification and rollback.** After the change, the app runs the success criteria itself.
+  If they fail, you choose: roll back (from the change journal), diagnose again, or keep and report.
+- **Finish gate.** Before reporting, Lain re-reads your original request word for word.
+- **Learning without retraining.** Solved problems become playbooks (symptom, cause, fix, verification,
+  what misled), merged with similar ones and pruned when old. Domain facts go into topic files with sources
+  (`learn`). Rules about her own mistakes are only kept if you approve them (`propose_lesson`). Matching
+  playbooks, facts and lessons are offered at the start of a similar task. `/learned` lists them; all
+  are stored in the vault.
+- **Thinking budgets enforced by the app.** Each phase has a reasoning budget (short for routine steps,
+  long for diagnosis and planning). When it runs out, she's asked to decide without further deliberation.
+- **Edits that would break a file are rejected** before they're written; the file stays as it was.
+  Already-broken files can still be repaired step by step.
+- **Arrow keys work** in every prompt: move within the line, Home/End, word editing, and ↑/↓ history
+  (kept in memory only).
+- **Image Studio:** `/list` and `/delete` (last picture, numbers, ranges or all). The file manager's Trash
+  can't be used for the vault (it lives in RAM, and trashing would copy pictures to the normal disk);
+  Shift+Delete there also works.
+
+## 1.4.1 (2026-11-28)
+
+Fixes from real use of 1.4.0: the change journal no longer mistakes text for redirects, writes made from
+inline code are recognised as changes, and Ctrl+C is respected.
+
+- **Writes made from inline code count as changes.** `python3 -c`, `node -e` and heredoc scripts that call
+  device or SDK setters (`set_*`, `load_profile`, `save_*`), write files, or start processes are now
+  recognised as changes. They're recorded in the journal, count for the finishing check, and are blocked
+  after a report until you pick.
+- **No more false "changes".** A `>` or `->` inside quoted text (for example in a Python f-string) is no
+  longer treated as a file redirect, so read-only commands don't appear in `/changes` or the final report.
+- **Ctrl+C is final.** Stopping Lain while she's answering no longer triggers the finishing check right
+  afterwards.
+- Memory notes can be up to 1500 characters, and Lain is told to save one fact per note so each can be
+  updated or forgotten on its own.
+- SysAdmin rule: SDK/library objects are snapshots, so re-read the live state for each sample, and suspect
+  the measurement when it contradicts what you can see.
+
 ## 1.4.0 (2026-11-28)
 
 A big toolbox upgrade: every change is recorded and can be undone, edits are checked automatically, Lain

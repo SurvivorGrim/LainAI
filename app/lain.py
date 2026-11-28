@@ -423,6 +423,7 @@ def restart_self(state):
 def main():
     ui.title("Lain AI")
     ui.save_tty()
+    ui.enable_line_editing()
     reboot_in = os.environ.pop("LAIN_REBOOT", "")      # set by /reboot: model key|online|session file
     splash()
     upd, upd_thread = {}, None

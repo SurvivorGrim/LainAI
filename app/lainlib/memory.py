@@ -44,7 +44,7 @@ class Memory:
 
     def add(self, fact, scope="machine"):
         scope = scope if scope in self.files else "machine"
-        fact = " ".join(str(fact or "").split())[:400]
+        fact = " ".join(str(fact or "").split())[:1500]
         if len(fact) < 5:
             return "Error: the fact is empty or too short."
         lines = self._read(scope)

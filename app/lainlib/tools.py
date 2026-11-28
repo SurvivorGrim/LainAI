@@ -65,13 +65,39 @@ def _count_lines(lines, limit):
 
 
 # commands that (probably) change the system: used for the journal, the finishing check and the post-report block
-CHANGES = re.compile(r"(^|[;&|]\s*|\bsudo\s+)(systemctl\b.*\b(enable|disable|start|stop|restart|mask|daemon-reload)"
+_CHANGE_WORDS = re.compile(r"(^|[;&|]\s*|\bsudo\s+)(systemctl\b.*\b(enable|disable|start|stop|restart|mask|daemon-reload)"
                      r"|apt(-get)?\s+(install|remove|purge)|dnf\s|pacman\s+-[SR]|pip3?\s+install|npm\s+i|snap\s|flatpak\s+(install|uninstall)"
                      r"|rm\s|mv\s|cp\s|touch\s|truncate\s|dd\s|chmod\s|chown\s|ln\s|mkdir\s|tee\s|sed\s+-i|kill|pkill|crontab|git\s+(commit|push|reset|checkout)"
                      r"|sysctl\s+(-w|-p|--system)|ufw\s+(enable|disable|allow|deny|reject|limit|default|reset|delete)"
                      r"|modprobe\s|usermod\s|chage\s|passwd\s|update-grub|install\s+-"
-                     r"|Set-|New-|Remove-|Stop-|Start-|Restart-|Copy-Item|Move-Item|reg\s+(add|delete|import))"
-                     r"|[^2&]>>?\s*(?!/dev/null)[^&\s]", re.I)
+                     r"|Set-|New-|Remove-|Stop-|Start-|Restart-|Copy-Item|Move-Item|reg\s+(add|delete|import))", re.I)
+_REDIRECT = re.compile(r"[^2&<>-]>>?\s*(?!/dev/null|&)[^&\s]")
+# code that writes to devices/services/files from inside a script (python -c, node -e...): SDK setters, profile
+# loads, saves, direct writes. A shell regex can't see these, so they're matched in the code text itself.
+_CODE_WRITES = re.compile(r"\.(set_\w+|load_profile|save_profile|save_mode|delete_profile|apply\w*|commit|write(_\w+)?|"
+                          r"send(_\w+)?|clear|unlink|rmtree|remove|rename|replace|chmod|chown|mkdir|makedirs|"
+                          r"write_text|write_bytes|truncate|kill|terminate)\s*\(|\bopen\([^)]*['\"][wax+]+['\"]|"
+                          r"subprocess\.(run|call|Popen|check_\w+)\s*\(|os\.system\s*\(", re.I)
+
+
+def _unquoted(command):
+    """The command with quoted strings blanked out (so '->' or '>' inside a string isn't a redirect)."""
+    return re.sub(r"'[^']*'|\"(?:\\.|[^\"\\])*\"", "''", command or "")
+
+
+class _Changes:
+    """Does this command (probably) change something? Shell verbs anywhere, redirects outside quotes, and
+    writes made from inside inline code (python -c, node -e, heredocs)."""
+    @staticmethod
+    def search(command):
+        c = command or ""
+        if _CHANGE_WORDS.search(c) or _REDIRECT.search(_unquoted(c)):
+            return True
+        inline = re.search(r"\b(python3?|node|perl|ruby)\b[^|;]*\s(-c|-e)\s|<<-?\s*['\"]?\w+", c)
+        return bool(inline and _CODE_WRITES.search(c))
+
+
+CHANGES = _Changes()
 
 
 def privilege():
@@ -263,6 +289,9 @@ class Tools:
         self.scratch = None        # private scratch folder (RAM on Linux) for screenshots etc.
         self.notes_file = None     # scratchpad notes for this conversation (vault)
         self.second_opinion = None # agent callback: fresh-context review
+        self.flow = None           # flow.Flow: the phased engineering process (set by the agent)
+        self.flow_tool = None      # agent callback for phase_done / hypothesis / change_plan / research
+        self.knowledge = None      # knowledge.Knowledge: playbooks, topic facts, approved lessons (vault)
 
     # ------------------------------------------------------------------ schemas
     def schemas(self):
@@ -391,8 +420,9 @@ class Tools:
             _schema("job_stop", "Stop a background job.", {"id": {"type": "integer"}}, ["id"]),
             _schema("remember", "Save a lasting fact to your memory (encrypted in the vault, shown to you in future "
                     "sessions): how this computer is set up (paths, services, what the user built and why), the user's "
-                    "preferences, decisions. Only stable, useful facts - not task progress. scope: machine (this "
-                    "computer) or general (the user).",
+                    "preferences, decisions. Only stable, useful facts - not task progress. ONE fact per call (call it "
+                    "several times for several facts) so each can be updated or forgotten on its own. scope: machine "
+                    "(this computer) or general (the user).",
                     {"fact": {"type": "string"}, "scope": {"type": "string", "enum": ["machine", "general"]}}, ["fact"]),
             _schema("recall", "Search your memory for notes (all of them are not always shown).",
                     {"query": {"type": "string"}}, ["query"]),
@@ -429,6 +459,55 @@ class Tools:
                              "charts, scanned documents. The image is shown to you right after this call. To see the "
                              "screen, first save a screenshot with run_command, then view it.",
                              {"path": {"type": "string"}}, ["path"]))
+        s += [
+            _schema("learn", "Save a lasting DOMAIN fact you verified (how a program/protocol/device behaves, a "
+                    "known issue and its fix) to your topic knowledge in the vault, with its source. Facts about "
+                    "this particular computer go to remember instead.",
+                    {"topic": {"type": "string", "description": "short topic, e.g. openrgb, systemd-user-units, nginx"},
+                     "fact": {"type": "string"}, "source": {"type": "string", "description": "URL, man page or 'tested here'"}},
+                    ["topic", "fact"]),
+            _schema("propose_lesson", "Propose a rule for YOURSELF after you made a mistake (e.g. 'SDK objects are "
+                    "snapshots - refresh before each reading'). The user decides whether you keep it.",
+                    {"rule": {"type": "string"}, "why": {"type": "string"}}, ["rule", "why"]),
+        ]
+        if self.flow and self.flow.active():
+            s += [
+                _schema("phase_done", "Finish the current phase of the task. The app checks the phase's requirements "
+                        "and moves on (or tells you what's missing).",
+                        {"summary": {"type": "string", "description": "what this phase found or did (cite E/U IDs)"}}, ["summary"]),
+                _schema("hypothesis", "Add or update a hypothesis about the cause. Keep 2-4 competing ones; mark them "
+                        "supported/refuted with evidence IDs from tool results (E7) or the user's words (U2).",
+                        {"id": {"type": "string", "description": "H1, H2... (omit to add a new one)"},
+                         "statement": {"type": "string"}, "predicts": {"type": "string", "description": "what we'd observe if true"},
+                         "test": {"type": "string", "description": "a read-only test that tells it apart from the others"},
+                         "status": {"type": "string", "enum": ["open", "supported", "refuted"]},
+                         "evidence": {"type": "array", "items": {"type": "string"}},
+                         "confidence": {"type": "number"}}, ["statement"]),
+                _schema("change_plan", "The fix as a reviewable plan: steps (action, expect, check, rollback) and "
+                        "success criteria - read-only commands with the result that proves it worked, decided now.",
+                        {"steps": {"type": "array", "items": {"type": "object", "properties": {
+                            "action": {"type": "string"}, "expect": {"type": "string"}, "check": {"type": "string"},
+                            "rollback": {"type": "string"}}, "required": ["action", "check", "rollback"]}},
+                         "criteria": {"type": "array", "items": {"type": "object", "properties": {
+                             "what": {"type": "string"}, "command": {"type": "string"},
+                             "expect": {"type": "string", "description": "exit0 | contains:TEXT | not:TEXT | regex:RE | <N | >=N (first number in the output)"}},
+                             "required": ["what", "command"]}},
+                         "scope": {"type": "string", "description": "exactly what will be touched"},
+                         "safe_test": {"type": "string", "description": "how to test it safely first (dry run, copy, one device)"}},
+                        ["steps", "criteria"]),
+                _schema("research", "Check a hypothesis or symptom against outside knowledge in one call: builds "
+                        "search queries (personal details removed), searches the offline libraries%s, reads the "
+                        "best sources and returns matching known issues with their fixes and sources." % (
+                            " and the web" if self.online else ""),
+                        {"question": {"type": "string", "description": "symptom + product + version, or the hypothesis to check"}},
+                        ["question"]),
+                _schema("save_playbook", "Save a solved problem for next time: symptom, root cause, fix, how it was "
+                        "verified, and what was misleading.",
+                        {"title": {"type": "string"}, "symptom": {"type": "string"}, "cause": {"type": "string"},
+                         "fix": {"type": "string"}, "verify": {"type": "string"}, "misleading": {"type": "string"},
+                         "tags": {"type": "array", "items": {"type": "string"}}}, ["symptom", "cause", "fix"]),
+            ]
+            s = [x for x in s if self.flow.allowed(x["function"]["name"]) or x["function"]["name"] in ("learn", "propose_lesson")]
         if self.online:
             s += [
                 _schema("web_search", "Search the web (DuckDuckGo). Returns titles, URLs and snippets.",
@@ -438,6 +517,10 @@ class Tools:
                         {"url": {"type": "string"}, "max_chars": {"type": "integer"},
                          "start": {"type": "integer", "description": "character offset to continue from"}}, ["url"]),
             ]
+            if self.flow and self.flow.active():
+                s = [x for x in s if self.flow.allowed(x["function"]["name"])]
+        if self.flow and self.flow.active():
+            s = [x for x in s if x["function"]["name"] != "update_plan"]      # the flow has its own plan
         return s
 
     # ------------------------------------------------------------------ helpers
@@ -525,6 +608,17 @@ class Tools:
 
     # ------------------------------------------------------------------ dispatch
     def run(self, name, args):
+        if self.flow and self.flow.active() and name in ("phase_done", "hypothesis", "change_plan", "research"):
+            if not self.flow_tool:
+                return "Error: not available."
+            try:
+                return clip(self.flow_tool(name, args))
+            except TypeError as e:
+                return "Error: bad arguments for %s: %s" % (name, e)
+        if self.flow and self.flow.active() and not self.flow.allowed(name) and name not in ("learn", "propose_lesson"):
+            return ("Not run: %s isn't available in the %s phase. %s" % (
+                name, self.flow.phase, "This phase is read-only - put changes in the plan." if self.flow.readonly()
+                else "Finish this phase with phase_done first."))
         fn = getattr(self, "t_" + name, None)
         if not fn or (name in ("web_search", "fetch_url") and not self.online):
             return "Error: unknown tool %r" % name
@@ -610,6 +704,16 @@ class Tools:
             return args.get("question", "")[:100]
         if name == "notes":
             return args.get("action", "")
+        if name in ("phase_done",):
+            return args.get("summary", "")[:100]
+        if name == "hypothesis":
+            return "%s %s %s" % (args.get("id", "new"), args.get("status", ""), args.get("statement", "")[:80])
+        if name == "change_plan":
+            return "%d steps, %d criteria" % (len(args.get("steps") or []), len(args.get("criteria") or []))
+        if name in ("research",):
+            return args.get("question", "")[:100]
+        if name in ("learn", "save_playbook", "propose_lesson"):
+            return (args.get("topic") or args.get("title") or args.get("symptom") or args.get("rule") or "")[:80]
         if name == "report_findings":
             return "%s (%d items)" % (args.get("title", ""), len(args.get("items") or []))
         if name == "update_plan":
@@ -626,6 +730,12 @@ class Tools:
         where = self.path(cwd) if cwd else self.cwd
         if where != self.cwd:
             ui.out("    " + ui.DIM + "in " + where + ui.R)
+        if self.flow and self.flow.readonly() and CHANGES.search(command):
+            ui.out("    " + ui.WARN + "refused: the %s phase is read-only (look, don't touch) - /allow lets Lain change "
+                   "things anyway" % self.flow.phase + ui.R)
+            return ("Not run: you're in the %s phase, which is read-only, and this command would change something "
+                    "(even a test that sets, loads, saves, restarts or writes counts). Find out with read-only "
+                    "commands; put any change in the plan." % self.flow.phase)
         if background and self.jobs is None:
             background = False
         ok, why = self._approve("run in the background" if background else "run",
@@ -823,6 +933,9 @@ class Tools:
                 ui.out("    " + ui.OK + "+ " + l[: ui.cols() - 8] + ui.R)
             if content.count("\n") > 12:
                 ui.out("    " + ui.DIM + "  ..." + ui.R)
+        broken = self._would_break(p, old, content)
+        if broken:
+            return broken
         ok, why = self._approve("write", self._touches_self(path=p), _file_risk(p, content))
         if not ok:
             return "The user declined this write." + (" They said: " + why if why else "")
@@ -847,6 +960,9 @@ class Tools:
         if n > 1 and not replace_all:
             return "Error: old_text appears %d times in %s. Add surrounding lines to make it unique, or set replace_all." % (n, p)
         new = text.replace(old_text, new_text) if replace_all else text.replace(old_text, new_text, 1)
+        broken = self._would_break(p, text, new)
+        if broken:
+            return broken
         a, r = self._show_diff(text, new, p)
         ok, why = self._approve("edit", self._touches_self(path=p), _file_risk(p, new_text))
         if not ok:
@@ -859,6 +975,24 @@ class Tools:
         ui.out("    " + ui.OK + "└ edited %s (+%d -%d)" % (p, a, r) + ui.R)
         return "Edited %s (%d replacement%s)" % (p, n if replace_all else 1,
                                                 "s" if replace_all and n > 1 else "") + self._check(p, new)
+
+    def _would_break(self, p, old, new):
+        """Guardrail: refuse a change that turns a valid file (or a new one) into an invalid one."""
+        try:
+            ok_new, msg = checks.check_text(p, new)
+        except Exception:
+            return ""
+        if ok_new is not False:
+            return ""
+        if old is not None:
+            try:
+                if checks.check_text(p, old)[0] is False:
+                    return ""                      # it was already broken: let Lain repair it step by step
+            except Exception:
+                pass
+        ui.out("    " + ui.RED + "✗ rejected - this would break the file: " + msg.split("\n")[0] + ui.R)
+        return ("Rejected: this change would leave %s invalid (%s). The file was NOT changed. Fix the content and "
+                "try again." % (p, msg))
 
     def _check(self, p, text=None):
         """Automatic syntax/config check after a change (the app's, not the model's)."""
@@ -886,6 +1020,9 @@ class Tools:
             if n > 1 and not e.get("replace_all"):
                 return "Error: edit %d: old_text appears %d times - add context or set replace_all. Nothing was changed." % (i, n)
             new = new.replace(e["old_text"], e["new_text"]) if e.get("replace_all") else new.replace(e["old_text"], e["new_text"], 1)
+        broken = self._would_break(p, text, new)
+        if broken:
+            return broken
         a, r = self._show_diff(text, new, p)
         ok, why = self._approve("edit", self._touches_self(path=p), _file_risk(p, "\n".join(e["new_text"] for e in edits)))
         if not ok:
@@ -1515,6 +1652,40 @@ $u = Get-HotFix | Sort-Object InstalledOn -Descending | Select-Object -First 1
         for l in lines:
             ui.out("    " + l)
         return "Undo results:\n" + "\n".join(lines)
+
+    def t_learn(self, topic, fact, source=""):
+        if not self.knowledge:
+            return "Error: knowledge isn't available."
+        r = self.knowledge.learn(topic, fact, source)
+        ui.out("    " + ui.ART + "◇ " + r[:ui.cols() - 8] + ui.R)
+        return r
+
+    def t_save_playbook(self, symptom, cause, fix, title="", verify="", misleading="", tags=None):
+        if not self.knowledge:
+            return "Error: knowledge isn't available."
+        r = self.knowledge.add_playbook({"title": title, "symptom": symptom, "cause": cause, "fix": fix,
+                                         "verify": verify, "misleading": misleading, "tags": tags or []})
+        if self.flow and not r.startswith("Error"):
+            self.flow.playbook_saved = True
+        ui.out("    " + ui.ART + "◇ " + r[:ui.cols() - 8] + ui.R)
+        return r
+
+    def t_propose_lesson(self, rule, why):
+        if not self.knowledge:
+            return "Error: knowledge isn't available."
+        i = self.knowledge.propose_lesson(rule, why)
+        ui.out()
+        ui.out("  " + ui.ART + "◇ Lain suggests a rule for herself:" + ui.R)
+        ui.out("    " + rule)
+        ui.out("    " + ui.DIM + "why: " + why + ui.R)
+        ui.flush_input()
+        try:
+            a = input("    keep this rule for future tasks? [y/N] ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            a = ""
+        keep = a.startswith("y")
+        self.knowledge.set_lesson(i, keep)
+        return "The user %s this lesson." % ("approved - it will be shown to you in relevant future tasks" if keep else "declined")
 
     def t_second_opinion(self, question):
         if not self.second_opinion:

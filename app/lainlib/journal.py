@@ -180,7 +180,8 @@ class Journal:
             seen.add(p)
             files.append(self.file_entry(p, how, sudo))
 
-        for m in _REDIR.finditer(command or ""):
+        unq = re.sub(r"'[^']*'|\"(?:\\.|[^\"\\])*\"", "''", command or "")   # '>' inside quotes isn't a redirect
+        for m in _REDIR.finditer(unq):
             if m.group(1) not in ("/dev/null", "&1", "&2"):
                 fbackup(m.group(1), "redirect", "sudo" in command)
         for toks, sudo, raw in segments(command):

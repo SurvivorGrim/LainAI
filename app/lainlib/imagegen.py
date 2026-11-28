@@ -27,6 +27,8 @@ HELP = [
     ("/again", "same prompt again with new seeds"),
     ("/open", "open the last picture in your image viewer"),
     ("/folder", "open the vault's images folder"),
+    ("/list", "numbered list of your pictures (newest first)"),
+    ("/delete", "delete the last picture  ·  /delete 3  or  /delete 2-5  (numbers from /list)  ·  /delete all"),
     ("/auto", "toggle opening each picture as soon as it's done"),
     ("/settings", "show the current settings"),
     ("/exit", "disconnect (also Ctrl+D)"),
@@ -300,6 +302,8 @@ class Studio:
             for k, v in HELP:
                 ui.out("  " + ui.ART + "%-12s" % k + ui.R + " " + v)
             ui.out(ui.DIM + "  Ctrl+C while drawing cancels that picture." + ui.R)
+            ui.out(ui.DIM + "  In a file manager the Trash doesn't work for the vault (it lives in RAM, and trashing would copy\n"
+                   "  your picture to the normal disk) - use /delete here, or Shift+Delete there." + ui.R)
         elif cmd == "/size":
             self._size(arg.lower())
         elif cmd == "/n":
@@ -326,6 +330,10 @@ class Studio:
                 ui.out(ui.DIM + "  nothing to open yet" + ui.R if not self.last_file else ui.RED + "  couldn't open an image viewer" + ui.R)
         elif cmd == "/folder":
             open_file(self.out_dir) or ui.out(ui.RED + "  couldn't open a file manager" + ui.R)
+        elif cmd == "/list":
+            self.list_pictures()
+        elif cmd == "/delete":
+            self.delete(arg.lower())
         elif cmd == "/auto":
             self.auto_open = not self.auto_open
             ui.out(ui.DIM + "  auto-open %s" % ("on" if self.auto_open else "off") + ui.R)
@@ -334,6 +342,59 @@ class Studio:
         else:
             ui.out(ui.DIM + "  unknown command - /help lists them" + ui.R)
         return True
+
+    def pictures(self):
+        """Pictures in the vault folder, newest first."""
+        try:
+            fs = [os.path.join(self.out_dir, f) for f in os.listdir(self.out_dir)
+                  if f.lower().endswith((".png", ".jpg", ".jpeg", ".webp"))]
+        except OSError:
+            return []
+        return sorted(fs, key=os.path.getmtime, reverse=True)
+
+    def list_pictures(self):
+        pics = self.pictures()
+        if not pics:
+            ui.out(ui.DIM + "  no pictures yet" + ui.R)
+            return
+        for i, p in enumerate(pics, 1):
+            ui.out("  %3d  %s  %s" % (i, os.path.basename(p), ui.DIM + ui.human(os.path.getsize(p)) + ui.R))
+
+    def delete(self, arg):
+        pics = self.pictures()
+        if not pics:
+            ui.out(ui.DIM + "  no pictures to delete" + ui.R)
+            return
+        if not arg:
+            targets = [self.last_file] if self.last_file and os.path.exists(self.last_file) else pics[:1]
+        elif arg == "all":
+            targets = pics
+        else:
+            nums = set()
+            for a, b in re.findall(r"(\d+)(?:\s*-\s*(\d+))?", arg):
+                nums.update(range(int(a), int(b or a) + 1))
+            targets = [pics[n - 1] for n in sorted(nums) if 1 <= n <= len(pics)]
+            if not targets:
+                ui.out(ui.DIM + "  no such picture - /list shows the numbers" + ui.R)
+                return
+        for t in targets[:10]:
+            ui.out("  " + ui.WARN + "delete " + ui.R + os.path.basename(t))
+        if len(targets) > 10:
+            ui.out(ui.DIM + "  ... and %d more" % (len(targets) - 10) + ui.R)
+        if not ui.ask("Delete %s permanently? [y/N] " % ("this picture" if len(targets) == 1 else "these %d pictures" % len(targets)),
+                      2, fresh=True).strip().lower().startswith("y"):
+            ui.out(ui.DIM + "  nothing deleted" + ui.R)
+            return
+        n = 0
+        for t in targets:
+            try:
+                os.remove(t)
+                n += 1
+            except OSError as e:
+                ui.out(ui.RED + "  couldn't delete %s: %s" % (os.path.basename(t), e) + ui.R)
+        if self.last_file in targets:
+            self.last_file = None
+        ui.out(ui.OK + "  deleted %d picture%s" % (n, "" if n == 1 else "s") + ui.R)
 
     def make(self, prompt):
         self.last_prompt = prompt

@@ -29,21 +29,22 @@ def _shebang(text):
     return first
 
 
-def check(path, text=None):
-    """Validate a file Lain just wrote. Returns (ok, message) or (None, "") when there's nothing to check."""
+def check(path, text=None, hint=None):
+    """Validate a file Lain just wrote. Returns (ok, message) or (None, "") when there's nothing to check.
+    hint: the real path when `path` is a temporary copy (decides which check applies)."""
     try:
         if text is None:
             with open(path, encoding="utf-8", errors="replace") as f:
                 text = f.read()
     except OSError as e:
         return False, "couldn't read it back: %s" % e
-    low = path.lower().replace("\\", "/")
+    low = (hint or path).lower().replace("\\", "/")
     base = os.path.basename(low)
     ext = os.path.splitext(base)[1]
     bang = _shebang(text)
     try:
         if ext in (".py", ".pyw") or re.search(r"python", bang):
-            compile(text, path, "exec")
+            compile(text, hint or path, "exec")
             return True, "Python syntax OK"
         if ext == ".json" or base in (".eslintrc", "composer.lock"):
             json.loads(text)
@@ -89,7 +90,7 @@ def check(path, text=None):
         user = "/.config/systemd/user" in low or "/systemd/user/" in low
         code, out = _run(["systemd-analyze"] + (["--user"] if user else []) + ["verify", path], timeout=30)
         # verify also complains about unrelated units on the system; keep only lines about this file
-        mine = [l for l in out.splitlines() if base in l.lower() or os.path.basename(path) in l]
+        mine = [l for l in out.splitlines() if base in l.lower() or os.path.basename(path).lower() in l.lower()]
         if code == 0 and not mine:
             return True, "systemd unit OK (systemd-analyze verify)"
         return (False, "systemd-analyze verify:\n" + _first_lines("\n".join(mine) or out)) if mine or code else (True, "systemd unit OK")
@@ -140,3 +141,31 @@ def check_note(path, text=None):
         return "\n[auto-check: %s]" % msg
     return ("\n[auto-check FAILED: %s]\nThe file is now broken. Fix this before doing anything else (or undo the "
             "change)." % msg)
+
+
+_EXTERNAL = (".sh", ".bash", ".ps1", ".js", ".mjs", ".cjs", ".yml", ".yaml", ".service", ".timer", ".socket", ".path",
+             ".target", ".mount", ".automount", ".desktop")
+
+
+def check_text(path, text):
+    """Check content BEFORE it's written (guardrail: a broken edit is rejected, the file stays as it was).
+    Checks that need a file on disk run on a temporary copy with the same name."""
+    low = path.lower().replace("\\", "/")
+    base = os.path.basename(low)
+    needs_file = base.endswith(_EXTERNAL) or "/sudoers" in low or base == "sshd_config" or base == "fstab" \
+        or (text.startswith("#!") and re.search(r"\b(ba)?sh\b", text.split("\n", 1)[0]))
+    if not needs_file:
+        return check(path, text)
+    import tempfile
+    d = tempfile.mkdtemp(prefix="lain-check-")
+    tmp = os.path.join(d, os.path.basename(path))
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(text)
+        return check(tmp, text, hint=path)
+    finally:
+        try:
+            os.remove(tmp)
+            os.rmdir(d)
+        except OSError:
+            pass
