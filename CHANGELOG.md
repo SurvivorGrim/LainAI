@@ -5,6 +5,24 @@ The version lives in the `VERSION` file. When `VERSION` on the `main` branch is 
 Lain offers the update at start-up (and in menu `u`), showing the short summary at the top of that
 version's section below.
 
+## 2.0.2 (2026-11-28)
+
+Closes the gaps that let a "figure out why and propose a solution" request turn into unasked changes.
+
+- **Changes always go through an approved plan.** If a request handled as a plain question tries to change
+  anything (a changing command, or writing or editing a file), the app refuses and turns it into a change
+  task at the PLAN phase: plan → you approve → change → verify.
+- **"Propose", "suggest", "recommend", "only investigate", "don't change anything" are respected.** These
+  requests run as a read-only review, and attempts to change things are refused.
+- **Messages starting with a stray letter** (like a typo'd "y ...") are no longer mistaken for a short
+  "yes" reply. Only genuinely short replies skip the process.
+- **Undo works in every phase.** Restoring a known-good state isn't "touching", and it still asks you
+  first. Requests to revert or undo are no longer turned into an investigation.
+- **Commands on later lines are checked too.** A changing command after a newline (e.g. a comment line,
+  then `rm`), or after `xargs`, `exec` or `time`, is now recognised as a change.
+- **Comment-only commands are refused.** Commands that only contain comments or `echo` are no longer run
+  as "steps".
+
 ## 2.0.1 (2026-11-28)
 
 The offline library menu shows how big each library is and checks the space before downloading.

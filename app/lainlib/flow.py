@@ -28,7 +28,8 @@ READ_TOOLS = {"read_file", "list_dir", "search_files", "find_files", "outline", 
               "security_overview", "hardware_info", "net_diag", "package_info", "docs", "git", "measure",
               "job_status", "recall", "notes", "web_search", "fetch_url", "view_image", "screenshot", "zoom",
               "run_command", "remember", "forget", "learn"}
-WRITE_TOOLS = {"write_file", "edit_file", "multi_edit", "run_tests", "job_stop", "undo"}
+WRITE_TOOLS = {"write_file", "edit_file", "multi_edit", "run_tests", "job_stop"}
+ALWAYS = {"undo", "learn", "propose_lesson"}     # restoring a known-good state is never "touching" (and asks first)
 
 PHASES = {
     "investigate": {
@@ -112,12 +113,25 @@ _ASK = re.compile(r"\?\s*$|\b(let me know|tell me|which (one|of)|would you like|
                   r"shall i|confirm|choose|pick)\b", re.I)
 
 
+_PROPOSE = re.compile(r"\b(propose|suggest|recommend|what would you|how would you|how (should|could) (i|we)|"
+                      r"(only|just) (look|investigate|check|diagnose|report)|don'?t (change|touch|fix)|do not (change|touch|fix)|"
+                      r"without (changing|touching)|report (back|a solution|a fix))\b", re.I)
+
+
+def wants_proposal(text):
+    """The user asked for a proposal/diagnosis, not for changes - the plan must come back for approval."""
+    return bool(_PROPOSE.search(text or ""))
+
+
 def classify(text, job):
     """Which track a request needs. Quick questions stay quick."""
     if job not in ("SysAdmin", "Coding"):
         return "quick"
     t = text.strip()
-    if len(t) < 12 or t.startswith("(") or re.match(r"^(yes|no|ok|y|n|do it|go|thanks|thank you)\b", t, re.I):
+    if re.search(r"\b(revert|undo|roll ?back|put (it|everything) back)\b", t, re.I):
+        return "quick"                       # rolling back is the undo tool's job, in any phase
+    short_reply = len(t) <= 25 and re.match(r"^(yes|no|ok|okay|y|n|yep|nope|do it|go( ahead)?|thanks|thank you|sure)\b", t, re.I)
+    if len(t) < 12 or t.startswith("(") or short_reply:
         return "quick"
     trouble, change, review = _TROUBLE.search(t), _CHANGE.search(t), _REVIEW.search(t)
     if trouble and (change or not review or re.search(r"\bfix|why|wrong\b", t, re.I)):
@@ -180,7 +194,7 @@ class Flow:
     def allowed(self, name):
         if not self.active():
             return True
-        if self.allow_changes and name in WRITE_TOOLS:
+        if name in ALWAYS or (self.allow_changes and name in WRITE_TOOLS):
             return True
         return name in self.info()["tools"]
 

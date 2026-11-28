@@ -65,7 +65,7 @@ def _count_lines(lines, limit):
 
 
 # commands that (probably) change the system: used for the journal, the finishing check and the post-report block
-_CHANGE_WORDS = re.compile(r"(^|[;&|]\s*|\bsudo\s+)(systemctl\b.*\b(enable|disable|start|stop|restart|mask|daemon-reload)"
+_CHANGE_WORDS = re.compile(r"(^|[;&|\n(]\s*|\bsudo\s+|\bxargs\s+|\bexec\s+|\btime\s+)(systemctl\b.*\b(enable|disable|start|stop|restart|mask|daemon-reload)"
                      r"|apt(-get)?\s+(install|remove|purge)|dnf\s|pacman\s+-[SR]|pip3?\s+install|npm\s+i|snap\s|flatpak\s+(install|uninstall)"
                      r"|rm\s|mv\s|cp\s|touch\s|truncate\s|dd\s|chmod\s|chown\s|ln\s|mkdir\s|tee\s|sed\s+-i|kill|pkill|crontab|git\s+(commit|push|reset|checkout)"
                      r"|sysctl\s+(-w|-p|--system)|ufw\s+(enable|disable|allow|deny|reject|limit|default|reset|delete)"
@@ -292,6 +292,7 @@ class Tools:
         self.flow = None           # flow.Flow: the phased engineering process (set by the agent)
         self.flow_tool = None      # agent callback for phase_done / hypothesis / change_plan / research
         self.knowledge = None      # knowledge.Knowledge: playbooks, topic facts, approved lessons (vault)
+        self.escalate = None       # agent callback: a plain request tried to change something -> start a change task
 
     # ------------------------------------------------------------------ schemas
     def schemas(self):
@@ -730,6 +731,13 @@ class Tools:
         where = self.path(cwd) if cwd else self.cwd
         if where != self.cwd:
             ui.out("    " + ui.DIM + "in " + where + ui.R)
+        if not re.sub(r"(?m)^\s*(#.*|echo\b.*|true|:)?\s*$", "", command).strip():
+            return ("Not run: that command does nothing (only comments/echo). Don't use run_command to think out loud - "
+                    "decide, then run a real command, call a tool, or answer.")
+        if self.escalate and not (self.flow and self.flow.active()) and CHANGES.search(command):
+            stop = self.escalate("run: " + command.strip().splitlines()[-1][:120])
+            if stop:
+                return stop
         if self.flow and self.flow.readonly() and CHANGES.search(command):
             ui.out("    " + ui.WARN + "refused: the %s phase is read-only (look, don't touch) - /allow lets Lain change "
                    "things anyway" % self.flow.phase + ui.R)
@@ -915,7 +923,7 @@ class Tools:
 
     def t_write_file(self, path, content):
         p = self.path(path)
-        locked = self._self_locked(p)
+        locked = self._self_locked(p) or self._escalated(p)
         if locked:
             return locked
         old = None
@@ -950,7 +958,7 @@ class Tools:
 
     def t_edit_file(self, path, old_text, new_text, replace_all=False):
         p = self.path(path)
-        locked = self._self_locked(p)
+        locked = self._self_locked(p) or self._escalated(p)
         if locked:
             return locked
         text = open(p, encoding="utf-8", errors="replace").read()
@@ -975,6 +983,13 @@ class Tools:
         ui.out("    " + ui.OK + "└ edited %s (+%d -%d)" % (p, a, r) + ui.R)
         return "Edited %s (%d replacement%s)" % (p, n if replace_all else 1,
                                                 "s" if replace_all and n > 1 else "") + self._check(p, new)
+
+    def _escalated(self, p):
+        """A plain request tried to write a file: turn it into a change task first (plan -> user approves)."""
+        if self.escalate and not (self.flow and self.flow.active()) and not (
+                self.notes_file and os.path.dirname(p) == os.path.dirname(self.notes_file)):
+            return self.escalate("write %s" % p) or ""
+        return ""
 
     def _would_break(self, p, old, new):
         """Guardrail: refuse a change that turns a valid file (or a new one) into an invalid one."""
@@ -1004,7 +1019,7 @@ class Tools:
 
     def t_multi_edit(self, path, edits):
         p = self.path(path)
-        locked = self._self_locked(p)
+        locked = self._self_locked(p) or self._escalated(p)
         if locked:
             return locked
         if not isinstance(edits, list) or not edits:

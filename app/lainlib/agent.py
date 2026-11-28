@@ -13,7 +13,7 @@ import urllib.request
 
 from . import ui
 from .tools import load_image, image_message, CHANGES
-from .flow import Flow, classify, PHASES
+from .flow import Flow, classify, wants_proposal, PHASES
 
 HELP = [
     ("/help", "this list"),
@@ -315,6 +315,8 @@ class Agent:
         t.second_opinion = lambda q: self.second_opinion(q)
         t.flow = self.flow
         t.flow_tool = self.flow_tool
+        if self.pick.get("job") in ("SysAdmin", "Coding"):
+            t.escalate = self.escalate
         t.scratch = t.scratch or getattr(self.vault, "tmp", None)
         stamp = os.path.basename(self.session_file)[:-5]
         for what, make in (
@@ -778,6 +780,9 @@ class Agent:
                 uid, "It outranks your own readings." if f.phase in ("investigate", "diagnose") else "", f.phase)
         track = self.track_override or classify(text, self.pick.get("job"))
         self.track_override = None
+        if wants_proposal(text) and self.pick.get("job") in ("SysAdmin", "Coding") and track in ("quick", "change"):
+            track = "review"                  # "propose a solution" / "only investigate": nothing gets changed
+        self.last_request = text
         if track == "quick":
             return ""
         ctx = t.knowledge.context_for(text) if t.knowledge else ""
@@ -785,6 +790,23 @@ class Agent:
         ui.out(f.banner())
         ui.out(ui.DIM + "  (/track quick handles it as a plain request · /why shows progress)" + ui.R)
         return "\n\n" + note
+
+    def escalate(self, what):
+        """Called when a plain (quick) request tries to change something. Changes always go through a plan the
+        user approves - so the request becomes a change task, starting at PLAN (the looking is done)."""
+        f, t = self.flow, self.tools
+        req = getattr(self, "last_request", "") or next((_text_of(m["content"]) for m in reversed(self.messages)
+                                                         if m["role"] == "user"), "")
+        if wants_proposal(req):
+            return ("Not run: the user asked for a proposal/diagnosis, not for changes. Don't change anything - report "
+                    "what you found and propose the fix; the user decides.")
+        f.start("change", req, t.journal.request if t.journal else None)
+        f.skip_to("plan")
+        ui.out(ui.WARN + "  ▸ this request needs a change (%s) - it becomes a change task: plan → you approve → "
+               "change → verify" % what[:80] + ui.R)
+        ui.out(f.banner())
+        return ("Not run: changes go through a plan the user approves. The app turned this request into a change task "
+                "and you are now in the PLAN phase.\n" + f.phase_text())
 
     def _report_refs(self, text):
         """A short reply with numbers right after a report: spell out which findings they are, so a number can only
