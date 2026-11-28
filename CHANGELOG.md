@@ -5,6 +5,15 @@ The version lives in the `VERSION` file. When `VERSION` on the `main` branch is 
 Lain offers the update at start-up (and in menu `u`), showing the short summary at the top of that
 version's section below.
 
+## 2.0.1 (2026-11-28)
+
+The offline library menu shows how big each library is and checks the space before downloading.
+
+- Every library in menu `l` shows its current size from the Kiwix catalog (approximate when offline).
+- Before downloading, Lain lists the files, the total, the free space on the drive and what's left
+  afterwards. She refuses if less than 1 GB would remain, and asks you to confirm (default No).
+- The developer docs size is now looked up exactly.
+
 ## 2.0.0 (2026-11-28)
 
 Lain now runs real work as an engineering process the app controls: look first, diagnose with evidence,

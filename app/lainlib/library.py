@@ -28,9 +28,9 @@ KIWIX = {
 DEVDOCS = ["python", "bash", "javascript", "node", "git", "docker", "c", "cpp", "rust", "go", "typescript", "html",
            "css", "powershell", "nginx", "postgresql", "sqlite", "cmake", "react"]
 PACKS = [   # key, title, [(book name, flavour)], what it's for
-    ("archwiki", "Arch Wiki", [("archlinux_en_all", "maxi")], "the best Linux admin reference - useful on any distro"),
+    ("archwiki", "Arch Wiki", [("archlinux_en_all", "maxi")], "the best Linux admin reference, for any distro"),
     ("devdocs", "Developer docs (%d)" % len(DEVDOCS), [("devdocs_en_" + n, None) for n in DEVDOCS],
-     "Python, Bash, JS/Node, Git, Docker, C/C++, Rust, Go, PowerShell, nginx, SQL..."),
+     "Python, Bash, JS, Git, Docker, C/C++, Rust, Go..."),
     ("unix", "Unix & Linux Stack Exchange", [("unix.stackexchange.com_en_all", None)], "Linux/shell questions and answers"),
     ("askubuntu", "Ask Ubuntu", [("askubuntu.com_en_all", None)], "Ubuntu / Pop!_OS questions and answers"),
     ("serverfault", "Server Fault", [("serverfault.com_en_all", None)], "system/network administration Q&A"),
@@ -38,6 +38,48 @@ PACKS = [   # key, title, [(book name, flavour)], what it's for
     ("wiki-mini", "Wikipedia - intros only", [("wikipedia_en_all", "mini")], "first paragraph of every article"),
     ("wiki-nopic", "Wikipedia - full text", [("wikipedia_en_all", "nopic")], "every article, no pictures"),
 ]
+
+
+# approximate sizes (Kiwix catalog, Nov 2026) - shown when the catalog can't be reached
+APPROX = {"archlinux_en_all": 38_311_936, "unix.stackexchange.com_en_all": 1_316_253_696,
+          "askubuntu.com_en_all": 2_767_228_928, "serverfault.com_en_all": 1_636_338_688,
+          "superuser.com_en_all": 4_014_454_784, "wikipedia_en_all/mini": 14_386_799_616,
+          "wikipedia_en_all/nopic": 52_690_707_456, "devdocs": 50_000_000}
+KIWIX_BYTES = 40 * 2**20       # kiwix-serve for Linux + Windows, once
+
+
+def live_sizes(timeout=10):
+    """Current sizes per book from the catalog ({"name" or "name/flavour": bytes}), {} when offline."""
+    ns = {"a": "http://www.w3.org/2005/Atom"}
+    out = {}
+    queries = ["q=devdocs&count=500"] + ["name=%s&count=20" % n for n in
+                                                       ("archlinux_en_all", "unix.stackexchange.com_en_all", "askubuntu.com_en_all",
+                                                        "serverfault.com_en_all", "superuser.com_en_all", "wikipedia_en_all")]
+    for q in queries:
+        try:
+            feed = ET.fromstring(_get("https://library.kiwix.org/catalog/v2/entries?" + q, timeout))
+        except (OSError, ET.ParseError):
+            return {}
+        for e in feed.findall("a:entry", ns):
+            name, fl = e.findtext("a:name", "", ns), e.findtext("a:flavour", "", ns)
+            size = next((int(l.get("length") or 0) for l in e.findall("a:link", ns)
+                         if l.get("href", "").endswith(".zim.meta4")), 0)
+            for key in (name, "%s/%s" % (name, fl)):
+                out[key] = max(out.get(key, 0), size)
+    return out
+
+
+def pack_size(books, sizes):
+    """(bytes, exact?) for a pack."""
+    total, exact = 0, bool(sizes)
+    for name, fl in books:
+        key = "%s/%s" % (name, fl) if fl else name
+        v = sizes.get(key) or sizes.get(name)
+        if not v:
+            exact = False
+            v = APPROX.get(key) or APPROX.get(name) or (APPROX["devdocs"] // len(DEVDOCS) if name.startswith("devdocs_") else 0)
+        total += v
+    return total, exact
 
 
 def _get(url, timeout=30):
@@ -136,6 +178,8 @@ def install_kiwix(root):
 def menu(root):
     lib = os.path.join(root, "library")
     os.makedirs(lib, exist_ok=True)
+    with ui.Spinner("checking current sizes in the Kiwix catalog"):
+        sizes = live_sizes()
     while True:
         have = installed(root)
         ui.out()
@@ -143,11 +187,15 @@ def menu(root):
         lines = []
         for i, (key, title, books, what) in enumerate(PACKS, 1):
             got = [f for f in have if _belongs(f, books)]
+            size, exact = pack_size(books, sizes)
             tag = (ui.OK + "on the drive (%s)" % ui.human(sum(have[f] for f in got)) + ui.R) if got else ""
-            lines.append("  %d) %-30s %s%-58s%s %s" % (i, title, ui.DIM, what[:58], ui.R, tag))
+            lines.append("  %d) %-30s %9s  %s%-52s%s %s" % (i, title, ("" if exact else "~") + ui.human(size),
+                                                           ui.DIM, what[:52], ui.R, tag))
         ui.center_block(lines)
         free = shutil.disk_usage(root).free
         ui.out()
+        if not sizes:
+            ui.say("(offline - sizes are approximate)")
         ui.say("free on the drive: %s  ·  pick numbers to download/update (e.g. 1,2)  ·  r N = remove  ·  Enter = back" %
                ui.human(free))
         c = ui.ask("> ", 70, fresh=True).strip().lower()
@@ -182,11 +230,24 @@ def menu(root):
             ui.grn("Already up to date.")
             continue
         total = sum(t["bytes"] for t in todo)
-        ui.say("to download: %d file%s, %s" % (len(todo), "s" if len(todo) > 1 else "", ui.human(total)))
-        if total > free - 512 * 2**20:
-            ui.red("Not enough free space on the drive.")
+        kiwix_needed = not all(os.path.isfile(os.path.join(root, "engine", "kiwix", p, "VERSION")) for p in KIWIX)
+        total += KIWIX_BYTES if kiwix_needed else 0
+        free = shutil.disk_usage(root).free
+        reserve = 1 * 2**30                       # keep 1 GB free for the vault, logs and updates
+        ui.out()
+        for t in todo:
+            ui.out("    %-52s %10s" % (t["file"], ui.human(t["bytes"])))
+        if kiwix_needed:
+            ui.out("    %-52s %10s" % ("kiwix-serve (Linux + Windows, once)", ui.human(KIWIX_BYTES)))
+        ui.out()
+        ui.say("download: %s  ·  free on the drive: %s  ·  left afterwards: %s" % (
+            ui.human(total), ui.human(free), ui.human(max(0, free - total))))
+        if total > free - reserve:
+            ui.red("Not enough space: that needs %s, the drive has %s free (Lain keeps 1 GB spare for the vault "
+                   "and updates). Pick fewer, or remove something with r N." % (ui.human(total), ui.human(free)))
             continue
-        if ui.ask("Download now? [Y/n] ", 70).strip().lower().startswith("n"):
+        if not ui.ask("Are you sure you want to download %s? [y/N] " % ui.human(total), 70).strip().lower().startswith("y"):
+            ui.say("Nothing downloaded.")
             continue
         if not install_kiwix(root):
             ui.red("kiwix-serve didn't install - try again.")
