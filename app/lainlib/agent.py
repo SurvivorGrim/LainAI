@@ -161,6 +161,19 @@ JOB_HINTS = {
         "   - Back up what you remove into one dated folder and tell the user where it is.",
         "7. Report: each thing the user asked for, with the evidence that it now works; everything you created or "
         "changed (paths); and how to undo it.",
+        "Security reviews, audits and hardening ('is my PC safe', 'scan for problems', 'harden this'):",
+        "- Start with security_overview: what this machine is (desktop/server, who logs in), what is reachable from "
+        "the network and by which program, firewall, encryption, updates. That context decides what matters.",
+        "- Use the distro's packages for scanners (apt install lynis). Don't download and run binaries from the "
+        "internet. Say which scans actually ran, and don't install tools you won't run.",
+        "- Scanner checklists (Lynis, CIS) are written for multi-user internet servers. Triage EVERY finding for this "
+        "machine: does it matter here (is the thing reachable? is there a real threat?), what exactly the fix changes, "
+        "and what it could break (drivers, GPU, USB, builds, logins, network). A fix that risks more than it protects "
+        "is a 'skip' - say so plainly. Never present a scanner's list as a to-do list.",
+        "- Look for what scanners miss: services listening on all networks that don't need to, remote-access tools, "
+        "anything exposed to the LAN. Add those as findings.",
+        "- Present the result with report_findings (one numbered list with verdicts), then stop and wait. Then fix "
+        "only the numbers the user picked, one at a time: show the current value, change it, verify, give the undo.",
         "Always:",
         "- Target only the named device, service or setting, by a stable ID or name (not a list position that can "
         "change). No global profiles, resets or 'all devices' commands when the user asked about one thing.",
@@ -274,7 +287,7 @@ class Agent:
             "",
             "Environment:",
             "- OS: %s; shell for run_command: %s" % (h["os"], self.tools.shell),
-            "- User: %s on %s; home: %s" % (getpass.getuser(), socket.gethostname(), os.path.expanduser("~")),
+            self._who(),
             "- Working directory: %s" % self.tools.cwd,
             "- The user's private encrypted files folder (inside the vault): %s" % self.vault.files_dir(),
             "- Hardware: %s, %.0f GB RAM, GPU %s" % (h["cpu"], h["ram"], h["gpu_name"]),
@@ -294,8 +307,11 @@ class Agent:
             ("- When the user talks about the Lain AI project, the repo or the GitHub code, they mean their "
              "development copy (a git repo with install.sh and app/lain.py), not this running copy. Ask where it is "
              "if you don't know."),
-            "- This conversation is saved in the vault automatically. If the user has to restart you (e.g. as "
-            "administrator / with sudo), tell them to start Lain again and type /resume - no notes file needed.",
+            ("- This conversation is saved in the vault automatically. If the user has to restart you as "
+             "administrator, tell them to start Lain again and type /resume - no notes file needed." if os.name == "nt" else
+             "- Never ask the user to restart you with sudo: run the individual commands that need root with sudo "
+             "(the user types the password for each). This conversation is saved in the vault; after a restart "
+             "/resume brings it back."),
             "- You run on a local llama-server process (pid %d). Never kill or restart it: that ends this session. "
             "Changes to Lain's code only take effect after /reboot." % (self.engine.proc.pid if self.engine.proc else -1),
             "",
@@ -304,6 +320,17 @@ class Agent:
             "yourself with view_image (to see the screen, first save a screenshot with run_command using "
             "whatever screenshot tool this system has, then view the file).",
         ] if self.tools.vision else []) + [""] + PERSONA)
+
+    def _who(self):
+        p = self.tools.priv
+        if p["root"] and p["sudo"]:
+            return ("- User: %s on %s, home %s - but Lain was started with sudo, so YOU RUN AS ROOT: every command "
+                    "has full control with no password prompt. Be extra careful; files you create in the user's home "
+                    "end up owned by root (use sudo -u %s, or chown them back)." % (p["user"], socket.gethostname(),
+                                                                                  p["home"], p["user"]))
+        if p["root"]:
+            return "- User: %s on %s (ADMINISTRATOR / root); home: %s" % (p["user"], socket.gethostname(), p["home"])
+        return "- User: %s on %s; home: %s" % (p["user"], socket.gethostname(), p["home"])
 
     def reset(self):
         self.messages = [{"role": "system", "content": self.system_prompt()}]
@@ -539,6 +566,7 @@ class Agent:
         if len(users) >= 1:
             self._drop_images(users[-1])
         self.turn_start = len(self.messages)
+        text = text + self._report_refs(text)
         self.messages.append(image_message(text, imgs) if imgs else {"role": "user", "content": text})
         self.tools.halt = False
         self.tools.pending_images = []
@@ -552,6 +580,22 @@ class Agent:
         for m in self.messages[1:self.turn_start]:
             m.pop("reasoning_content", None)
         self.save()
+
+    def _report_refs(self, text):
+        """A short reply with numbers right after a report: spell out which findings they are, so a number can only
+        mean one thing (a model once mapped 'yes on 1,2,3' to the wrong list and changed the wrong things)."""
+        rep = self.tools.report
+        if not rep or len(text) > 240:
+            return ""
+        nums = []
+        for a, b in re.findall(r"(?<![\d.])(\d{1,2})(?:\s*-\s*(\d{1,2}))?(?![\d.%])", text):
+            nums += range(int(a), int(b or a) + 1) if not b or int(b) - int(a) < 40 else [int(a)]
+        nums = sorted(set(nums))
+        if not nums or any(n < 1 or n > len(rep) for n in nums):
+            return ""
+        return ("\n\n(Lain app: if these numbers refer to your last report, they are: %s. First restate what you'll "
+                "do for each, then do them one at a time - only these.)" %
+                "; ".join("%d = %s" % (n, rep[n - 1]["finding"]) for n in nums))
 
     def _brake(self):
         """Emergency brake: nothing more runs for this request, and auto-approve goes off."""
@@ -575,7 +619,8 @@ class Agent:
     ASK_AFTER = 6          # failed steps in a row -> pause and ask the user
     CHECK_EVERY = 25       # tool steps in one request -> pause and ask the user
     REPEATS_ASK = 4        # identical read-only look-ups repeated in one request -> pause and ask the user
-    _READ_TOOLS = ("read_file", "list_dir", "search_files", "system_info", "web_search", "fetch_url")
+    _READ_TOOLS = ("read_file", "list_dir", "search_files", "system_info", "service_health", "security_overview",
+                   "web_search", "fetch_url")
     _WAITS = re.compile(r"\b(sleep|Start-Sleep|timeout\s+/t|wait|watch|tail\s+-f|journalctl\b.*-f)\b", re.I)
 
     @staticmethod
@@ -607,7 +652,9 @@ class Agent:
     # commands that (probably) change the system - used to decide whether a finishing check is worth it
     _CHANGES = re.compile(r"(^|[;&|]\s*|\bsudo\s+)(systemctl\b.*\b(enable|disable|start|stop|restart|mask|daemon-reload)"
                           r"|apt(-get)?\s+(install|remove|purge)|dnf\s|pacman\s+-[SR]|pip3?\s+install|npm\s+i|snap\s|flatpak\s+(install|uninstall)"
-                          r"|rm\s|mv\s|cp\s|chmod\s|chown\s|ln\s|mkdir\s|tee\s|sed\s+-i|kill|pkill|crontab|git\s+(commit|push|reset|checkout)"
+                          r"|rm\s|mv\s|cp\s|touch\s|truncate\s|dd\s|chmod\s|chown\s|ln\s|mkdir\s|tee\s|sed\s+-i|kill|pkill|crontab|git\s+(commit|push|reset|checkout)"
+                          r"|sysctl\s+(-w|-p|--system)|ufw\s+(enable|disable|allow|deny|reject|limit|default|reset|delete)"
+                          r"|modprobe\s|usermod\s|chage\s|passwd\s|update-grub|install\s+-"
                           r"|Set-|New-|Remove-|Stop-|Start-|Restart-|Copy-Item|Move-Item|reg\s+(add|delete|import))"
                           r"|[^2&]>>?\s*(?!/dev/null)[^&\s]", re.I)
 
@@ -666,6 +713,7 @@ class Agent:
         fails, steps, n, seen, last_ok = 0, 0, 0, {}, 0   # steps: since last checkpoint; n: whole request
         changed, checked = False, False                    # did this request change anything? finishing check done?
         done, last_change, repeats = {}, 0, 0              # read-only results by call; step of the last change; re-runs
+        reported = False                                   # report_findings shown: wait for the user's numbers
         for _ in range(200):   # hard safety cap; checkpoints below normally stop runaways long before this
             self._trim()
             if not self._ensure_engine():
@@ -689,7 +737,7 @@ class Agent:
                 left = self.tools.unfinished()
                 new_left = bool(left) and left != self.nudged_plan     # don't nag about the same open steps every turn
                 waiting = self._asks_user(msg.get("content"))
-                if waiting and not changed:
+                if (waiting or reported) and not changed:
                     break                                  # Lain asked the user something: their answer comes first
                 if not (changed or new_left):
                     break
@@ -723,6 +771,11 @@ class Agent:
                         done[sig] = (again[0] + 1, again[1], again[2])
                         repeats += 1
                         ui.out("    " + ui.DIM + "(not re-run - same as before, nothing changed since)" + ui.R)
+                    elif reported and (name in ("write_file", "edit_file") or
+                                       (name == "run_command" and self._CHANGES.search(args.get("command", "")))):
+                        result = ("Not run: you just showed the user your report. Change nothing until they pick "
+                                  "numbers - stop now and wait for their answer.")
+                        ui.out("    " + ui.DIM + "(blocked - waiting for you to pick from the report)" + ui.R)
                     elif prev and name != "read_file" and (prev[0] >= 2 or last_ok <= prev[1]):
                         # the same failing call again with nothing changed in between (or a third time): don't run it
                         result = "Not run: you already tried exactly this in this request and it failed%s." % (
@@ -735,6 +788,8 @@ class Agent:
                         except KeyboardInterrupt:
                             result = "Stopped by the user (emergency brake)."
                             self.tools.halt = True
+                    if name == "report_findings" and not result.startswith("Error"):
+                        reported = True
                     if again and note.startswith(" [Lain app: NOT run again"):
                         pass                   # served from the saved output
                     elif result.startswith("Not run:"):
@@ -885,6 +940,7 @@ class Agent:
     # ------------------------------------------------------------------ loop
     def read_input(self):
         prompt = "\n" + ui.ART + "you ❯ " + ui.R
+        ui.restore_tty()                 # a command stopped at a password prompt may have switched echo off
         line = input(prompt)
         if line.strip() == '"""':
             buf = []
@@ -945,7 +1001,7 @@ class Agent:
             self.save()
             self.session_file = os.path.join(self.vault.sessions_dir(), datetime.datetime.now().strftime("%Y%m%d-%H%M%S") + ".json")
             self.reset()
-            self.tools.plan, self.tools.plan_note = [], ""
+            self.tools.plan, self.tools.plan_note, self.tools.report = [], "", []
             ui.out(ui.DIM + "  fresh conversation" + ui.R)
         elif cmd == "/resume":
             self.resume()

@@ -376,6 +376,24 @@ def menu(h, plan, rec):
 
 
 # ---------------------------------------------------------------- main
+def root_check():
+    """Started with sudo? Then every command Lain runs has full control of the computer with no password in
+    between. Say so plainly and let the user back out (Linux). Returns False to quit."""
+    from lainlib.tools import privilege
+    p = privilege()
+    if not p["root"]:
+        return True
+    if os.name == "nt":
+        ui.center("Lain is running as administrator - commands you approve can change anything on this PC.", ui.WARN)
+        return True
+    ui.out()
+    ui.center("Lain is running as root%s." % (" (started with sudo by %s)" % p["user"] if p["sudo"] else ""), ui.WARN)
+    ui.center("Every command Lain runs - and every one you approve - has full control of this computer,", ui.WARN)
+    ui.center("with no password prompt in between to make you stop and look.", ui.WARN)
+    ui.center("Safer: start Lain normally (no sudo). She asks for your password only for commands that need it.", ui.DIM)
+    return ui.ask("Continue as root anyway? [y/N] ", 44, fresh=True).strip().lower().startswith("y")
+
+
 def relaunch():
     """Start the (new) Lain fresh - used after an update."""
     args = [sys.executable, "-I", "-B", "-X", "utf8", os.path.abspath(__file__)] + sys.argv[1:]
@@ -399,6 +417,7 @@ def restart_self(state):
 
 def main():
     ui.title("Lain AI")
+    ui.save_tty()
     reboot_in = os.environ.pop("LAIN_REBOOT", "")      # set by /reboot: model key|online|session file
     splash()
     upd, upd_thread = {}, None
@@ -407,6 +426,8 @@ def main():
         from lainlib import updater
         upd_thread = threading.Thread(target=updater.startup_check, args=(ROOT, upd), daemon=True)
         upd_thread.start()
+    if not reboot_in and not root_check():
+        return
     stop_strays()
     h, plan, rec = scan_hardware()
     if upd_thread:
@@ -463,7 +484,8 @@ def main():
         if not engine.wait_ready("%s - %s (%s)" % (pick["mode"], pick["name"], pick["file"])):
             ui.ask("Press Enter to close ", 40)
             return
-        tools = Tools(os.path.expanduser("~"), v.files_dir(), online, h)
+        from lainlib.tools import privilege
+        tools = Tools(privilege()["home"], v.files_dir(), online, h)   # under sudo: the real user's home, not /root
         tools.vision = bool(pick["mmproj_path"])
         tools.engine_pid = engine.proc.pid
         # Lain's own live install: everything except the vault and logs (the vault is open in RAM elsewhere)
@@ -484,6 +506,7 @@ def main():
     except VaultError as e:
         ui.red(str(e))
     finally:
+        ui.restore_tty()
         ui.out()
         if engine:
             with ui.Spinner("putting Lain to sleep (stopping the engine)"):

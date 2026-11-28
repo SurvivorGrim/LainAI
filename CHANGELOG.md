@@ -5,6 +5,36 @@ The version lives in the `VERSION` file. When `VERSION` on the `main` branch is 
 Lain offers the update at start-up (and in menu `u`), showing the short summary at the top of that
 version's section below.
 
+## 1.3.0 (2026-11-28)
+
+Security reviews that judge every finding against your actual machine, guard rails for risky "hardening"
+changes, and no more invisible typing after an interrupted password prompt.
+
+- **New security_overview tool.** Before any audit, Lain looks at what this machine actually is and what it
+  exposes: desktop or server, who can log in, every service listening on the network (with the program behind
+  it, including AppImages), SSH, firewall and its default policy, disk encryption, Secure Boot, updates, admin
+  accounts and installed security tools. On Windows: listening ports, RDP, SMB, remote-access tools, firewall,
+  antivirus, BitLocker and Secure Boot.
+- **New report_findings tool.** Audit results are shown as one numbered table: for each finding, whether it
+  matters on this machine, exactly what the fix changes, what the fix could break, and a do / maybe / skip
+  verdict, with a recommendation line. Checklist scanners such as Lynis are written for servers; Lain now
+  triages their output instead of turning it into a to-do list, and adds things scanners miss.
+- **Nothing changes until you pick.** After a report, Lain can't make changes in the same request. When you
+  answer with numbers ("do 2, 5" or "1-3"), Lain is told exactly which findings those numbers mean.
+- **Risky changes always ask, even in auto mode, and say why:** kernel.modules_disabled and other kernel
+  security settings, permanent sysctl files, restricting compilers, password expiry and account locks,
+  downloading programs or piping scripts from the internet, firewall policy, stopping core services
+  (network, login, SSH), bootloader, disks and partitions, package removal, and edits to sudo/PAM/SSH/login
+  configuration. Reading these settings is not affected.
+- **Running as root is flagged.** Started with sudo, Lain warns that every command has full control and asks
+  whether to continue. She also works in your own home folder (not /root), knows who you really are, and no
+  longer suggests restarting her with sudo: single commands use sudo instead.
+- **Typing stays visible.** If a command is stopped while it asks for a password (sudo, ssh), the terminal
+  could be left with echo off. Lain now restores the terminal after every command, before every prompt and
+  on exit.
+- `touch`, `truncate`, `dd`, `sysctl -w`, `ufw`, `modprobe`, `usermod`, `chage` and `passwd` count as changes
+  for the finishing check.
+
 ## 1.2.1 (2026-11-28)
 
 Safer vault saving: unplugging the drive right after closing Lain can no longer leave an empty vault.

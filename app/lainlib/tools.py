@@ -10,6 +10,7 @@ import re
 import shutil
 import socket
 import subprocess
+import textwrap
 import threading
 import time
 
@@ -61,6 +62,27 @@ def _count_lines(lines, limit):
             seen[l] = seen.get(l, 0) + 1
     out = [("%dx " % n if n > 1 else "") + l[:300] for l, n in seen.items()]
     return out[:limit] + (["... %d more different lines" % (len(out) - limit)] if len(out) > limit else [])
+
+
+def privilege():
+    """Who Lain really runs as: {"root": bool, "user": real user, "home": real user's home, "sudo": started via sudo}.
+    Under `sudo linux.sh` the effective user is root but the person at the keyboard is SUDO_USER."""
+    if IS_WIN:
+        try:
+            import ctypes
+            admin = bool(ctypes.windll.shell32.IsUserAnAdmin())
+        except Exception:
+            admin = False
+        return {"root": admin, "user": getpass.getuser(), "home": os.path.expanduser("~"), "sudo": False}
+    root = os.geteuid() == 0
+    su = os.environ.get("SUDO_USER", "")
+    if root and su and su != "root":
+        try:
+            import pwd
+            return {"root": True, "user": su, "home": pwd.getpwnam(su).pw_dir, "sudo": True}
+        except (KeyError, ImportError):
+            pass
+    return {"root": root, "user": getpass.getuser(), "home": os.path.expanduser("~"), "sudo": False}
 
 
 _BOOT_TARGETS = {"default.target", "multi-user.target", "graphical.target"}
@@ -125,6 +147,81 @@ def image_message(text, imgs):
     return {"role": "user", "content": parts}
 
 
+# Changes that look like routine "hardening" but can break a desktop, lock the user out, cut the network or run
+# code from the internet. Lain always asks for these - even in /auto - and shows WHY, whatever the model thinks.
+# ACTIONS match commands that change something by themselves; FILES match sensitive config paths/settings and only
+# count when they're being written (write_file/edit_file, or a command that writes) - reading them is fine.
+_RISKY_ACTIONS = [
+    (r"kernel\.modules_disabled\s*=\s*1|>\s*/proc/sys/kernel/modules_disabled",
+     "kernel.modules_disabled=1 stops the kernel loading ANY driver until reboot: new USB devices (this drive too), "
+     "the GPU driver after updates. Saved to sysctl.d it can break graphics or boot."),
+    (r"\bkernel\.(sysrq|yama\.\w+|unprivileged_\w+|kexec_\w+|perf_\w+|kptr_restrict|dmesg_restrict)\s*=",
+     "kernel security setting - some values break debuggers, Flatpak/Steam/browser sandboxes or emergency keys. "
+     "One at a time; note the old value first (sysctl NAME)."),
+    (r"\bsysctl\s+(-p|--system)\b",
+     "loads kernel settings from files, the same way every boot will. Check each value in them first."),
+    (r"\bchmod\b[^|;&]*(/usr/bin/|/usr/lib/gcc|/usr/libexec/gcc)\S*\b(gcc|g\+\+|cc|c\+\+|as|ld|make|clang|cpp)\b",
+     "restricting compilers breaks pip/npm builds, DKMS (the NVIDIA driver rebuild after kernel updates) and your own dev work."),
+    (r"\bchage\s+(?!-l\b)\S|\b(passwd\s+-[lde]|usermod\s+(-L|--lock|-e|-s\s*/\S*nologin)|deluser|userdel)\b",
+     "password expiry or account lock - on a personal computer this mostly risks locking YOU out."),
+    (r"\b(curl|wget)\b[^|;]*\|\s*(sudo\s+)?(ba|z|da)?sh\b",
+     "downloads a script from the internet and runs it unseen. Prefer the distro package (apt/dnf), or download, read, then run."),
+    (r"(\bcurl\b[^|;]*(\s-[a-zA-Z]*[oO]\b|--output|>)|\bwget\b|Invoke-WebRequest|\biwr\b)[^|;]*"
+     r"\.(sh|run|bin|exe|msi|ps1|AppImage|deb|rpm|tar\.gz|tgz|tar\.xz|zip)\b",
+     "downloads a program from the internet. Prefer the distro package; otherwise check the official checksum or "
+     "signature before running it."),
+    (r"\bufw\s+(enable|reset|default\s+deny)|\biptables\s+(-P|-F|--policy|--flush)|\bnft\s+(flush|delete)|"
+     r"Set-NetFirewallProfile|netsh\s+advfirewall\s+(reset|set)",
+     "firewall policy change - can cut network access (remote sessions, LAN devices, games, printers)."),
+    (r"\bsystemctl\s+(stop|disable|mask)\s+[^|;&]*\b(NetworkManager|systemd-networkd|systemd-resolved|wpa_supplicant|"
+     r"gdm3?|sddm|lightdm|cosmic-greeter|display-manager|ssh|sshd|polkit|dbus)\b",
+     "stops a core service - can cut the network, the desktop login, or remote access."),
+    (r"\b(update-grub|grub-install|grub-mkconfig|efibootmgr|kernelstub|bootctl\s+(install|update|remove))\b",
+     "bootloader / kernel command line - a mistake here can stop the computer from booting."),
+    (r"\b(mkfs\S*|wipefs|fdisk|sfdisk|parted|sgdisk|cryptsetup)\b(?![^|;&]*\s(-l|--list|print|status|luksDump)\b)|\bdd\b[^|;&]*\bof=/dev/",
+     "disks or partitions - can destroy data or stop the system from booting."),
+    (r"\brm\s+-[a-zA-Z]*r[a-zA-Z]*\s+(/|/etc|/usr|/boot|/var|/home|~)/?(\s|$)", "recursive delete of a system folder."),
+    (r"\bapt(-get)?\s+(-y\s+)?(purge|remove|autoremove)\b|\bdnf\s+remove\b|\bpacman\s+-R",
+     "removes packages - check what else goes with them first (apt -s remove ...)."),
+    (r"\b(Remove-MpPreference|Set-MpPreference\s+[^|;]*-Disable\w*\s+\$?true|Uninstall-WindowsFeature|bcdedit\s+/set|manage-bde\s+-off)\b",
+     "turns off a Windows security feature or changes boot settings."),
+]
+_RISKY_FILES = [
+    (r"/etc/default/grub|/boot/(efi|grub|loader)|/etc/kernelstub",
+     "bootloader / kernel command line - a mistake here can stop the computer from booting."),
+    (r"/etc/(fstab|crypttab)\b", "mounts - a mistake can stop the system from booting."),
+    (r"/etc/sudoers|/etc/pam\.d/|/etc/security/|/etc/login\.defs|/etc/ssh/sshd_config|PASS_(MAX|MIN)_DAYS|pam_(pwquality|faillock|tally)",
+     "login/sudo/PAM configuration - a mistake can lock you out of sudo or logging in. Keep a root shell open while testing."),
+    (r"/etc/sysctl\.(d/|conf)", "permanent kernel settings (applied at every boot) - a bad value survives reboots."),
+    (r"/etc/modprobe\.d/", "driver loading rules - blacklisting the wrong module can kill the GPU, Wi-Fi or USB."),
+]
+_RISKY_ACTIONS = [(re.compile(rx, re.I), why) for rx, why in _RISKY_ACTIONS]
+_RISKY_FILES = [(re.compile(rx, re.I), why) for rx, why in _RISKY_FILES]
+_WRITES = re.compile(r"\bsed\s+(-[a-zA-Z]*\s+)*-i|\btee\b|(^|[^0-9&<])>>?\s*(?!/dev/null|&)[^\s&]|\b(cp|mv|rm|ln|install|"
+                     r"truncate|chmod|chown|nano|vi|vim|perl\s+-[a-z]*i)\b|Set-Content|Add-Content|Out-File|Remove-Item", re.I)
+
+
+def risk_of(text, writes=True):
+    """Why this command (or file write) is a risky change, or "". `writes`: the text writes files (sensitive
+    config paths only count then)."""
+    text = text or ""
+    for rx, why in _RISKY_ACTIONS:
+        if rx.search(text):
+            return why
+    if writes or _WRITES.search(text):
+        for rx, why in _RISKY_FILES:
+            if rx.search(text):
+                return why
+    return ""
+
+
+def _file_risk(path, content):
+    """write_file/edit_file: risky config path? (The content only counts for system config - a script or project
+    file that merely mentions these settings is fine.)"""
+    sysconf = path.replace("\\", "/").startswith(("/etc/", "/boot/", "/proc/", "/sys/"))
+    return risk_of(path + ("\n" + content if sysconf else ""))
+
+
 def _schema(name, desc, props, required=()):
     return {"type": "function", "function": {"name": name, "description": desc, "parameters": {
         "type": "object", "properties": props, "required": list(required)}}}
@@ -146,6 +243,8 @@ class Tools:
         self.pending_images = []   # images view_image loaded; the agent shows them to the model next
         self.plan = []             # update_plan checklist: [{"step", "status"}], shown with /plan
         self.plan_note = ""
+        self.report = []           # last report_findings items [{"n", "finding", "verdict"}]: what the user's numbers mean
+        self.priv = privilege()
 
     # ------------------------------------------------------------------ schemas
     def schemas(self):
@@ -182,6 +281,30 @@ class Tools:
                     "status, unit file and recent log lines of every service/task matching it. Use it early whenever "
                     "something stopped working, isn't there after a reboot, or 'used to work'. Read-only.",
                     {"name": {"type": "string", "description": "optional word to focus on, e.g. rgb, docker, nginx"}}),
+            _schema("security_overview", "What THIS machine is and what is actually exposed - the context every "
+                    "security finding must be judged against: who Lain runs as, desktop or server, how many people "
+                    "log in, every service listening on the network (with the program behind it, and whether it is "
+                    "reachable from other devices or only this PC), SSH/remote-desktop, firewall, disk encryption, "
+                    "Secure Boot, updates, admin accounts, antivirus. Read-only. Call it FIRST in any security "
+                    "review, audit, hardening or 'is my PC safe' task - before and next to any scanner.", {}),
+            _schema("report_findings", "Present the results of a review, audit or scan to the user as ONE numbered "
+                    "list the app renders as a table. For EACH finding judge it against this machine (from "
+                    "security_overview): does it matter here, what exactly the fix changes, what the fix could break, "
+                    "and your verdict. Include things the scanners missed. The user answers with these numbers. "
+                    "Change nothing until they do.",
+                    {"title": {"type": "string"},
+                     "context": {"type": "string", "description": "1-2 lines: what kind of machine this is and what is exposed"},
+                     "ran": {"type": "string", "description": "which scans/checks actually ran (and which were installed but NOT run)"},
+                     "items": {"type": "array", "items": {"type": "object", "properties": {
+                         "finding": {"type": "string", "description": "short name, with the scanner's ID if any"},
+                         "here": {"type": "string", "description": "does it matter on THIS machine, and why"},
+                         "fix": {"type": "string", "description": "exactly what would be changed"},
+                         "fix_risk": {"type": "string", "enum": ["none", "low", "medium", "high"]},
+                         "risk_why": {"type": "string", "description": "what the fix could break"},
+                         "verdict": {"type": "string", "enum": ["do", "optional", "skip"]}},
+                         "required": ["finding", "here", "fix", "fix_risk", "verdict"]}},
+                     "summary": {"type": "string", "description": "one or two lines: the bottom line and your recommendation"}},
+                    ["title", "items"]),
             _schema("update_plan", "Keep a short checklist for any task that needs more than a couple of steps. "
                     "Call it before you start and whenever a step changes status; always send the whole list. "
                     "Exactly one step should be in_progress while you work. The user sees it (and can view it any "
@@ -234,8 +357,12 @@ class Tools:
                 "yourself. If the user wants the Lain AI project changed, work in their development copy (the git repo) "
                 "instead. Only if they really mean this running copy, tell them to type /selfedit first." % p)
 
-    def _approve(self, what, force=False):
-        if force:
+    def _approve(self, what, force=False, risk=""):
+        if risk:
+            ui.out("    " + ui.RED + "⚠ risky: " + risk + ui.R)
+            ui.out("    " + ui.DIM + "(always asks, even in auto mode)" + ui.R)
+            force = True
+        elif force:
             ui.out("    " + ui.WARN + "this touches Lain's own engine or files - asking even in auto mode" + ui.R)
             if not self.selfedit:
                 ui.out("    " + ui.WARN + "(self-edit is locked: say no unless you want Lain to change her running copy)" + ui.R)
@@ -351,6 +478,8 @@ class Tools:
             return args.get("url", "")
         if name == "view_image":
             return args.get("path", "")
+        if name == "report_findings":
+            return "%s (%d items)" % (args.get("title", ""), len(args.get("items") or []))
         if name == "update_plan":
             st = args.get("steps") if isinstance(args.get("steps"), list) else []
             return "%d steps, %d done" % (len(st), sum(1 for x in st if isinstance(x, dict) and x.get("status") == "done"))
@@ -365,7 +494,7 @@ class Tools:
         where = self.path(cwd) if cwd else self.cwd
         if where != self.cwd:
             ui.out("    " + ui.DIM + "in " + where + ui.R)
-        ok, why = self._approve("run", self._touches_self(command=command + " " + where))
+        ok, why = self._approve("run", self._touches_self(command=command + " " + where), risk_of(command, writes=False))
         if not ok:
             return "The user declined to run this command." + (" They said: " + why if why else "")
         if IS_WIN:
@@ -439,6 +568,7 @@ class Tools:
         except subprocess.TimeoutExpired:
             kill_tree(p)
             p.wait()
+        ui.restore_tty()                # e.g. sudo stopped at its password prompt leaves echo off
         el = time.time() - t0
         code = p.returncode
         nomatch = code == 1 and not status and _search_last(command)
@@ -514,7 +644,7 @@ class Tools:
                 ui.out("    " + ui.OK + "+ " + l[: ui.cols() - 8] + ui.R)
             if content.count("\n") > 12:
                 ui.out("    " + ui.DIM + "  ..." + ui.R)
-        ok, why = self._approve("write", self._touches_self(path=p))
+        ok, why = self._approve("write", self._touches_self(path=p), _file_risk(p, content))
         if not ok:
             return "The user declined this write." + (" They said: " + why if why else "")
         os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
@@ -536,7 +666,7 @@ class Tools:
             return "Error: old_text appears %d times in %s. Add surrounding lines to make it unique, or set replace_all." % (n, p)
         new = text.replace(old_text, new_text) if replace_all else text.replace(old_text, new_text, 1)
         a, r = self._show_diff(text, new, p)
-        ok, why = self._approve("edit", self._touches_self(path=p))
+        ok, why = self._approve("edit", self._touches_self(path=p), _file_risk(p, new_text))
         if not ok:
             return "The user declined this edit." + (" They said: " + why if why else "")
         with open(p, "w", encoding="utf-8", newline="") as f:
@@ -741,6 +871,220 @@ if ($f) {
         return _capture(["powershell.exe", "-NoProfile", "-Command",
                          "[Console]::OutputEncoding=[Text.Encoding]::UTF8; " + ps], timeout=90).strip() \
             or "Couldn't read services/event logs (PowerShell gave no output)."
+
+    # ------------------------------------------------------------------ security review
+    _VERDICT = {"do": ("DO", "OK"), "optional": ("MAYBE", "WARN"), "skip": ("SKIP", "DIM")}
+
+    def t_report_findings(self, title, items, context="", ran="", summary=""):
+        if not isinstance(items, list) or not items:
+            return "Error: items must be a non-empty list of findings."
+        w = ui.cols()
+        wrap = lambda text, ind: textwrap.wrap(str(text), max(30, w - len(ind) - 2), initial_indent=ind,
+                                               subsequent_indent=ind) or [ind]
+        ui.out()
+        ui.out("  " + ui.ART + "── " + str(title) + " ──" + ui.R)
+        for label, val in (("machine", context), ("ran", ran)):
+            if str(val or "").strip():
+                for l in wrap("%s: %s" % (label, val), "  "):
+                    ui.out(ui.DIM + l + ui.R)
+        self.report = []
+        groups = {"do": [], "optional": [], "skip": []}
+        for n, it in enumerate(items, 1):
+            if not isinstance(it, dict):
+                it = {"finding": str(it)}
+            v = it.get("verdict") if it.get("verdict") in self._VERDICT else "optional"
+            tag, col = self._VERDICT[v]
+            col = getattr(ui, col)
+            risk = it.get("fix_risk") if it.get("fix_risk") in ("none", "low", "medium", "high") else "?"
+            rcol = ui.RED if risk == "high" else ui.WARN if risk == "medium" else ui.DIM
+            ui.out()
+            ui.out("  %s%2d  %-5s%s  %s" % (col, n, tag, ui.R, str(it.get("finding", "?"))[: w - 14]))
+            for l in wrap("here: " + str(it.get("here", "")), "           "):
+                ui.out(ui.DIM + l + ui.R)
+            for l in wrap("fix:  " + str(it.get("fix", "")), "           "):
+                ui.out(ui.DIM + l + ui.R)
+            why = str(it.get("risk_why") or "").strip()
+            for l in wrap("risk of the fix: %s%s" % (risk, " - " + why if why else ""), "           "):
+                ui.out(rcol + l + ui.R)
+            self.report.append({"n": n, "finding": str(it.get("finding", "?"))[:120], "verdict": v, "risk": risk})
+            groups[v].append(str(n))
+        ui.out()
+        rec = "; ".join("%s: %s" % (k, ", ".join(groups[k])) for k in ("do", "optional", "skip") if groups[k])
+        ui.out("  " + ui.ART + "recommended  " + ui.R + rec)
+        if str(summary or "").strip():
+            for l in wrap(summary, "  "):
+                ui.out(l)
+        ui.out("  " + ui.DIM + "answer with the numbers to fix, e.g. 'do %s' - nothing has been changed" %
+               ",".join(groups["do"] or ["1"]) + ui.R)
+        return ("[report] Shown to the user as one numbered list:\n" +
+                "\n".join("%d. %s (verdict %s, fix risk %s)" % (r["n"], r["finding"], r["verdict"], r["risk"])
+                          for r in self.report) +
+                "\nThe table is already on screen - don't repeat it. At most add one or two sentences, then stop and "
+                "wait: change nothing until the user picks numbers.")
+
+    def t_security_overview(self):
+        with ui.Spinner("looking at what this machine is and what it exposes"):
+            text = self._security_win() if IS_WIN else self._security_linux()
+        ui.out("    " + ui.DIM + "└ done" + ui.R)
+        return text
+
+    def _security_linux(self):
+        pv, out = self.priv, []
+        add = out.append
+        if pv["root"]:
+            add("Lain runs as: ROOT%s - every command has full control, no password prompt in between." %
+                (" (sudo, real user %s, home %s)" % (pv["user"], pv["home"]) if pv["sudo"] else ""))
+        else:
+            add("Lain runs as: %s (normal user; commands that need root prompt for the sudo password)" % pv["user"])
+        # --- what kind of machine
+        users = []
+        try:
+            for l in open("/etc/passwd", encoding="utf-8", errors="replace"):
+                f = l.rstrip("\n").split(":")
+                if len(f) >= 7 and f[2].isdigit() and 1000 <= int(f[2]) < 60000 and not f[6].endswith(("nologin", "false")):
+                    users.append(f[0])
+        except OSError:
+            pass
+        gui = _capture(["systemctl", "get-default"]).strip() == "graphical.target" or \
+            _capture(["systemctl", "is-active", "display-manager"]).strip() == "active"
+        laptop = bool([b for b in os.listdir("/sys/class/power_supply") if b.startswith("BAT")]) \
+            if os.path.isdir("/sys/class/power_supply") else False
+        add("Machine: %s%s; people with a login: %d (%s)" % ("desktop with a graphical login" if gui else "no graphical login (server-like)",
+                                                             ", laptop (battery)" if laptop else "", len(users), ", ".join(users) or "?"))
+        admins = set()
+        for g in ("sudo", "wheel", "admin"):
+            f = _capture(["getent", "group", g]).strip().split(":")
+            if len(f) >= 4 and f[3]:
+                admins.update(f[3].split(","))
+        add("Admin (sudo) accounts: %s" % (", ".join(sorted(admins)) or "none found"))
+        # --- network exposure
+        add("")
+        add("Listening on the network (address -> who can reach it):")
+        rows, unknown = [], 0
+        for l in _capture(["ss", "-H", "-tulpn"]).splitlines():
+            f = l.split()
+            if len(f) < 5:
+                continue
+            proto, local = f[0], f[4]
+            host, _, port = local.rpartition(":")
+            host = host.strip("[]").split("%")[0]
+            if host.startswith("127.") or host in ("::1", "localhost"):
+                continue                                     # this PC only - not exposed
+            m = re.search(r'users:\(\("([^"]+)",pid=(\d+)', l)
+            who = "%s (pid %s)" % (m.group(1), m.group(2)) if m else "?"
+            if m:
+                try:
+                    args = open("/proc/%s/cmdline" % m.group(2), "rb").read().rstrip(b"\0").split(b"\0")
+                    args = [x.decode("utf-8", "replace") for x in args]
+                    env = open("/proc/%s/environ" % m.group(2), "rb").read().split(b"\0")
+                    app = next((e[9:].decode("utf-8", "replace") for e in env if e.startswith(b"APPIMAGE=")), "")
+                    shown = " ".join([app or args[0]] + args[1:])
+                    if shown and shown != m.group(1):
+                        who = "%s (pid %s: %s)" % (m.group(1), m.group(2), shown[:110])
+                except (OSError, IndexError):
+                    pass
+            else:
+                unknown += 1
+            scope = "ALL networks this PC is on (LAN; internet only if the router forwards it)" \
+                if host in ("0.0.0.0", "*", "::", "") else "network address %s" % host
+            if proto == "udp" and port in ("5353", "68", "546", "5355", "1900"):
+                scope += " - normal discovery/DHCP"
+            elif proto == "udp" and port.isdigit() and int(port) >= 32768:
+                continue                                     # a program's own reply socket (browser, games), not a service
+            rows.append("  %s %s:%s  %s  <- %s" % (proto, host or "*", port, who, scope))
+        out += rows or ["  nothing - no service accepts connections from other devices"]
+        if unknown and not pv["root"]:
+            add("  (? = owned by another user or the system: names need root - sudo ss -tulpn)")
+        sshd = shutil.which("sshd") or os.path.exists("/usr/sbin/sshd")
+        ssh_on = any(_capture(["systemctl", "is-active", u]).strip() == "active" for u in ("ssh", "sshd", "ssh.socket"))
+        add("SSH server: %s" % ("RUNNING" if ssh_on else "installed but not running" if sshd else "not installed"))
+        # --- firewall
+        fw = []
+        ufw = _capture(["ufw", "status"]) if pv["root"] else ""
+        if ufw:
+            fw.append("ufw: " + ufw.splitlines()[0].replace("Status: ", ""))
+        elif shutil.which("ufw"):
+            try:
+                en = re.search(r"^ENABLED=(\w+)", open("/etc/ufw/ufw.conf").read(), re.M)
+                pol = re.search(r'^DEFAULT_INPUT_POLICY="?(\w+)', open("/etc/default/ufw").read(), re.M) \
+                    if os.path.exists("/etc/default/ufw") else None
+                fw.append("ufw: %s (from ufw.conf)%s" % ("enabled" if en and en.group(1) == "yes" else "disabled",
+                                                        ", incoming by default: %s" % pol.group(1) if pol else ""))
+            except OSError:
+                fw.append("ufw: installed, state unknown (needs root)")
+        if _capture(["systemctl", "is-active", "firewalld"]).strip() == "active":
+            fw.append("firewalld: active")
+        if pv["root"] and shutil.which("nft"):
+            n = len([l for l in _capture(["nft", "list", "ruleset"]).splitlines() if l.strip().startswith("chain ")])
+            fw.append("nftables: %d chains loaded" % n)
+        add("Firewall: " + ("; ".join(fw) if fw else "none found (no ufw/firewalld)"))
+        if fw and rows:
+            add("  (with a firewall on, 'listening' isn't the same as 'reachable': check its rules - sudo ufw status "
+                "verbose - before calling a port exposed)")
+        # --- disk, boot, updates
+        src = _capture(["findmnt", "-no", "SOURCE", "/"]).strip()
+        types = _capture(["lsblk", "-sno", "TYPE", src]).split() if src else []
+        add("Disk encryption (system disk): %s" % ("yes (LUKS)" if "crypt" in types else "no" if types else "unknown"))
+        sb = _capture(["mokutil", "--sb-state"]).strip().splitlines()
+        add("Secure Boot: %s" % (sb[0] if sb else "unknown (mokutil not installed)"))
+        auto = ""
+        try:
+            auto = open("/etc/apt/apt.conf.d/20auto-upgrades").read()
+        except OSError:
+            pass
+        if os.path.exists("/etc/apt"):
+            add("Automatic security updates (unattended-upgrades): %s" %
+                ("on" if re.search(r'Unattended-Upgrade\s+"1"', auto) else "off or not configured"))
+            up = [l for l in _capture(["apt", "list", "--upgradable"], timeout=30).splitlines() if "upgradable" in l]
+            add("Updates waiting: %d package(s)%s" % (len(up), " - reboot required" if os.path.exists("/var/run/reboot-required") else ""))
+        # --- security tools present
+        have = [t for t in ("lynis", "rkhunter", "chkrootkit", "clamscan", "aide", "fail2ban-client", "nmap", "grype",
+                            "syft", "trivy", "auditctl", "apparmor_status") if shutil.which(t)]
+        add("Security tools installed: %s" % (", ".join(have) or "none"))
+        add("")
+        add("Judge every finding against this: checklist scanners (Lynis, CIS) assume a multi-user internet server. "
+            "On a single-user desktop, things only matter if they're reachable (see the listening list) or protect "
+            "against a real threat here; a 'fix' that can break drivers, builds or logins usually isn't worth it.")
+        return "\n".join(out)
+
+    def _security_win(self):
+        ps = r"""
+$ErrorActionPreference = 'SilentlyContinue'
+$admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+"Lain runs as: $env:USERNAME" + $(if ($admin) { ' (ADMINISTRATOR - commands can change anything)' } else { ' (normal user; some checks below need admin)' })
+$os = Get-CimInstance Win32_OperatingSystem
+$bat = @(Get-CimInstance Win32_Battery).Count
+"Machine: {0} {1}{2}" -f $os.Caption, $os.Version, $(if ($bat) { ', laptop (battery)' } else { '' })
+"Local accounts (enabled): " + ((Get-LocalUser | Where-Object Enabled | ForEach-Object Name) -join ', ')
+"Administrators group: " + ((Get-LocalGroupMember -SID S-1-5-32-544 | ForEach-Object Name) -join ', ')
+''
+'Listening on the network (not just this PC):'
+Get-NetTCPConnection -State Listen | Where-Object { $_.LocalAddress -notmatch '^(127\.|::1$)' } |
+  Sort-Object LocalPort -Unique | ForEach-Object { $p = Get-Process -Id $_.OwningProcess
+    '  tcp {0}:{1}  {2} (pid {3})' -f $_.LocalAddress, $_.LocalPort, $p.ProcessName, $_.OwningProcess }
+$rdp = (Get-ItemProperty 'HKLM:\System\CurrentControlSet\Control\Terminal Server').fDenyTSConnections
+'Remote Desktop: ' + $(if ($rdp -eq 0) { 'ENABLED' } else { 'off' })
+$smb = Get-SmbServerConfiguration
+'SMB file sharing: SMB1 ' + $(if ($smb.EnableSMB1Protocol) { 'ON (old, insecure)' } else { 'off' }) + '; shares: ' + ((Get-SmbShare | ForEach-Object Name) -join ', ')
+$rt = Get-Process | Where-Object { $_.ProcessName -match 'TeamViewer|AnyDesk|RustDesk|vnc|Parsec|Splashtop' } | ForEach-Object ProcessName | Sort-Object -Unique
+'Remote-access tools running: ' + $(if ($rt) { $rt -join ', ' } else { 'none' })
+'Firewall: ' + ((Get-NetFirewallProfile | ForEach-Object { '{0} {1} (inbound {2})' -f $_.Name, $(if ($_.Enabled) { 'on' } else { 'OFF' }), $_.DefaultInboundAction }) -join '; ')
+$av = Get-CimInstance -Namespace root/SecurityCenter2 -ClassName AntiVirusProduct | ForEach-Object displayName
+'Antivirus registered: ' + ($av -join ', ')
+$mp = Get-MpComputerStatus
+if ($mp) { 'Defender: real-time {0}, signatures from {1:yyyy-MM-dd}' -f $(if ($mp.RealTimeProtectionEnabled) { 'on' } else { 'OFF' }), $mp.AntivirusSignatureLastUpdated }
+$bl = Get-BitLockerVolume -MountPoint $env:SystemDrive
+'Disk encryption (BitLocker on system drive): ' + $(if ($bl) { $bl.ProtectionStatus } else { 'unknown (needs admin)' })
+$sb = Confirm-SecureBootUEFI
+'Secure Boot: ' + $(if ($sb -eq $true) { 'on' } elseif ($sb -eq $false) { 'off' } else { 'unknown (needs admin)' })
+$u = Get-HotFix | Sort-Object InstalledOn -Descending | Select-Object -First 1
+'Last Windows update installed: {0:yyyy-MM-dd} ({1})' -f $u.InstalledOn, $u.HotFixID
+''
+"Judge every finding against this: checklists assume a managed corporate PC or server. On a personal PC, things matter if they are reachable from the network or protect against a real threat here."
+"""
+        return _capture(["powershell.exe", "-NoProfile", "-Command",
+                         "[Console]::OutputEncoding=[Text.Encoding]::UTF8; " + ps], timeout=90).strip() \
+            or "Couldn't read the security overview (PowerShell gave no output)."
 
     def t_web_search(self, query, max_results=8):
         r = web.web_search(query, max_results)

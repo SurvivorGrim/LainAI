@@ -101,8 +101,35 @@ def title(t):
     out("\033]0;" + t + "\a", end="")
 
 
+_TTY = None     # the terminal's settings when Lain started (echo on, line editing), to put back after commands
+
+
+def save_tty():
+    """Remember the terminal's normal settings (Linux/macOS). Call once at startup."""
+    global _TTY
+    try:
+        if os.name != "nt" and sys.stdin.isatty():
+            import termios
+            _TTY = termios.tcgetattr(sys.stdin)
+    except Exception:
+        _TTY = None
+
+
+def restore_tty():
+    """Put the terminal back to normal. A program stopped while it asked for a password (sudo, ssh, gpg) leaves
+    echo switched off - then nothing you type shows up. Called after every command and before every prompt."""
+    try:
+        if _TTY is not None and sys.stdin.isatty():
+            import termios
+            if termios.tcgetattr(sys.stdin) != _TTY:
+                termios.tcsetattr(sys.stdin, termios.TCSADRAIN, _TTY)
+    except Exception:
+        pass
+
+
 def flush_input():
     """Throw away keys typed before the prompt appeared (e.g. during a long scan or load)."""
+    restore_tty()
     try:
         if os.name == "nt":
             import msvcrt
