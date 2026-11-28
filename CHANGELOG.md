@@ -5,6 +5,50 @@ The version lives in the `VERSION` file. When `VERSION` on the `main` branch is 
 Lain offers the update at start-up (and in menu `u`), showing the short summary at the top of that
 version's section below.
 
+## 1.4.0 (2026-11-28)
+
+A big toolbox upgrade: every change is recorded and can be undone, edits are checked automatically, Lain
+remembers how your computers are set up, reads offline documentation, and has tools for real evidence.
+
+- **Change journal and /undo.** The app records everything Lain changes. Files are backed up before
+  `write_file`/`edit_file` and before commands that write them (`sed -i`, `tee`, redirects, `cp`, `mv`, `rm`).
+  For commands, the undo is worked out from the real state before they run: `systemctl`
+  enable/disable/start/stop/mask, `sysctl -w` (old value), `chmod`/`chown` (old mode/owner), `mv`, `ln`,
+  `mkdir`, `ufw`, `apt install/remove`, `pip install`, `crontab`. `/changes` lists them, and `/undo` (or
+  `/undo all`) rolls them back after you approve. The final report is checked against this record.
+  Backups live in the vault.
+- **Automatic checks after every edit:** Python, JSON, TOML, XML, shell, PowerShell, JavaScript, YAML, systemd
+  units, desktop entries, sudoers (`visudo -c`), sshd_config (`sshd -t`), fstab (`findmnt --verify`), nginx,
+  and sysctl files (including unknown keys). A broken edit counts as a failed step.
+- **Memory.** `remember` / `recall` / `forget`: lasting facts about each computer (by hostname) and about
+  you, stored in the vault and shown to Lain at the start of every session. `/memory` lists them; you can
+  delete or add notes.
+- **Checks after reboot.** `expect_after_reboot` saves read-only checks. The next time Lain starts after a
+  reboot, she offers to run them and shows pass/fail.
+- **Offline docs.** The `docs` tool reads man pages (with find=WORD to get just the relevant parts),
+  `--help`, `/usr/share/doc`, and PowerShell Get-Help. The new menu `l` downloads offline libraries from the
+  Kiwix catalog, verified with SHA-256: Arch Wiki, 19 DevDocs references, Unix & Linux SE, Ask Ubuntu,
+  Server Fault, Super User, and Wikipedia (intros or full text). They're searched through a private
+  kiwix-serve on 127.0.0.1.
+- **Second opinion.** When three steps in a row fail, or when Lain asks for one, the same model looks at
+  the goal, the plan and the step log with a fresh context, and suggests the real cause and a different
+  approach.
+- **Long conversations are summarised** instead of cut: the older part is condensed into facts, decisions
+  and changes, so survey results aren't lost.
+- **New tools:** `find_files` (by name), `outline` (a file's structure with line numbers), `multi_edit`
+  (several edits, one approval), `git` (status/diff/log/show/blame), `run_tests` (detects pytest, npm,
+  cargo, go, make), `package_info` (owner, origin, dependencies, dry-run remove/install), `hardware_info`
+  (board, USB link speeds with their disks, PCI drivers, SMART, sensors, GPU, kernel errors),
+  `net_diag` (interfaces, VPN, DNS, router/DNS/internet tests; asks first when offline), `measure` (CPU,
+  memory, GPU, a process, a folder's growth, or any command's number over time), background jobs
+  (`run_command background=true`, `job_status`, `job_stop`, `/jobs`), and `notes` (a scratchpad that
+  survives context trimming).
+- **Vision:** `screenshot` (COSMIC, GNOME, KDE, grim, scrot, Windows) and `zoom` (crop and enlarge part of
+  an image).
+- **Research:** `fetch_url` reads PDFs (with pdftotext) and long pages in parts (`start`).
+- The system prompt now tells Lain which tool to use for finding, knowing, proving, changing and
+  remembering things.
+
 ## 1.3.0 (2026-11-28)
 
 Security reviews that judge every finding against your actual machine, guard rails for risky "hardening"

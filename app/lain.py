@@ -324,7 +324,8 @@ def menu(h, plan, rec):
             lines.append("  d) Download what this machine needs: " + ", ".join(sorted({m["name"] for m in missing})))
         elif all_missing:
             lines.append("  d) Download the other sizes (for using this drive on other machines)")
-        lines += ["  u) Check for updates (Lain v%s, models, engine)" % version(), "  q) Disconnect"]
+        lines += ["  l) Offline library: docs Lain can search without internet (Arch Wiki, DevDocs, Wikipedia...)",
+                  "  u) Check for updates (Lain v%s, models, engine)" % version(), "  q) Disconnect"]
         ui.center_block(lines)
         ui.out()
         if not numbered:
@@ -332,6 +333,10 @@ def menu(h, plan, rec):
         c = ui.ask("> [%d] " % default, 70, fresh=True).strip().lower()
         if c.startswith("q"):
             return None, False
+        if c.startswith("l"):
+            from lainlib import library
+            library.menu(ROOT)
+            continue
         if c.startswith("u") or c.startswith("d"):
             if c.startswith("u"):
                 updater.run(ROOT)
@@ -356,7 +361,7 @@ def menu(h, plan, rec):
         elif not c:
             pick = numbered[default - 1]          # Enter = the recommended choice
         else:                                     # never start a long model load on input we didn't understand
-            ui.red("Didn't understand %r - type a number, c/s/r/v/i, d, u or q." % c)
+            ui.red("Didn't understand %r - type a number, c/s/r/v/i, d, l, u or q." % c)
             time.sleep(2)
             continue
         if not pick["fits"]:
@@ -442,6 +447,7 @@ def main():
         ui.red(str(e))
         return
     engine = None
+    agent = None
     reboot_out = None
     rb_mode, rb_online, rb_session = (reboot_in.split("|", 2) + ["", "", ""])[:3] if reboot_in else ("", "", "")
 
@@ -491,13 +497,13 @@ def main():
         # Lain's own live install: everything except the vault and logs (the vault is open in RAM elsewhere)
         tools.protected = [os.path.realpath(os.path.join(ROOT, d)) for d in (
             "app", "engine", "models", "runtime", "bin", "data", "models.conf", "images.conf", "VERSION",
-            "README.txt", "Lain.bat")]
+            "README.txt", "Lain.bat", "library")]
         tools.protected += [os.path.realpath(os.path.join(os.path.dirname(ROOT), f)) for f in ("linux.sh", "windows.ps1")]
         tools.protected.append(os.path.realpath(engine.dir))
         agent = Agent(engine, tools, h, pick, v, online)
         sess = os.path.join(v.sessions_dir(), os.path.basename(rb_session)) if rb_session else ""
         if sess and os.path.isfile(sess):
-            agent.session_file = sess
+            agent.set_session(sess)
             agent.resume(sess)
         if agent.loop() == "reboot":
             reboot_out = "%s|%d|%s" % (pick["key"], 1 if online else 0, os.path.basename(agent.session_file))
@@ -508,6 +514,11 @@ def main():
     finally:
         ui.restore_tty()
         ui.out()
+        if agent:
+            try:
+                agent.shutdown()
+            except Exception:
+                pass
         if engine:
             with ui.Spinner("putting Lain to sleep (stopping the engine)"):
                 engine.stop()

@@ -14,7 +14,7 @@ import textwrap
 import threading
 import time
 
-from . import ui, web
+from . import ui, web, checks, systools, devtools
 
 IS_WIN = os.name == "nt"
 MAX_RESULT = 16000
@@ -62,6 +62,16 @@ def _count_lines(lines, limit):
             seen[l] = seen.get(l, 0) + 1
     out = [("%dx " % n if n > 1 else "") + l[:300] for l, n in seen.items()]
     return out[:limit] + (["... %d more different lines" % (len(out) - limit)] if len(out) > limit else [])
+
+
+# commands that (probably) change the system: used for the journal, the finishing check and the post-report block
+CHANGES = re.compile(r"(^|[;&|]\s*|\bsudo\s+)(systemctl\b.*\b(enable|disable|start|stop|restart|mask|daemon-reload)"
+                     r"|apt(-get)?\s+(install|remove|purge)|dnf\s|pacman\s+-[SR]|pip3?\s+install|npm\s+i|snap\s|flatpak\s+(install|uninstall)"
+                     r"|rm\s|mv\s|cp\s|touch\s|truncate\s|dd\s|chmod\s|chown\s|ln\s|mkdir\s|tee\s|sed\s+-i|kill|pkill|crontab|git\s+(commit|push|reset|checkout)"
+                     r"|sysctl\s+(-w|-p|--system)|ufw\s+(enable|disable|allow|deny|reject|limit|default|reset|delete)"
+                     r"|modprobe\s|usermod\s|chage\s|passwd\s|update-grub|install\s+-"
+                     r"|Set-|New-|Remove-|Stop-|Start-|Restart-|Copy-Item|Move-Item|reg\s+(add|delete|import))"
+                     r"|[^2&]>>?\s*(?!/dev/null)[^&\s]", re.I)
 
 
 def privilege():
@@ -245,6 +255,14 @@ class Tools:
         self.plan_note = ""
         self.report = []           # last report_findings items [{"n", "finding", "verdict"}]: what the user's numbers mean
         self.priv = privilege()
+        # set by lain.py / the agent (None = feature unavailable)
+        self.journal = None        # journal.Journal: every change recorded, /undo
+        self.memory = None         # memory.Memory: notes about this machine and the user (vault)
+        self.docs = None           # docs.Docs: offline documentation
+        self.jobs = None           # jobs.Jobs: background commands
+        self.scratch = None        # private scratch folder (RAM on Linux) for screenshots etc.
+        self.notes_file = None     # scratchpad notes for this conversation (vault)
+        self.second_opinion = None # agent callback: fresh-context review
 
     # ------------------------------------------------------------------ schemas
     def schemas(self):
@@ -257,7 +275,10 @@ class Tools:
                     "and put limits on anything that can wait (curl --max-time 10, ping -c 3, nc -w 3, head)." % self.shell,
                     {"command": {"type": "string", "description": "the command line to run"},
                      "cwd": {"type": "string", "description": "directory to run in (default: working directory)"},
-                     "timeout": {"type": "integer", "description": "seconds before it is stopped (default %d; raise it, up to 3600, for installs, builds or big downloads)" % DEFAULT_TIMEOUT}},
+                     "timeout": {"type": "integer", "description": "seconds before it is stopped (default %d; raise it, up to 3600, for installs, builds or big downloads)" % DEFAULT_TIMEOUT},
+                     "background": {"type": "boolean", "description": "run it as a background job and return at once "
+                                    "(for long installs/builds/downloads); check it with job_status. Can't ask for a "
+                                    "password: run `sudo -v` first if it needs sudo"}},
                     ["command"]),
             _schema("read_file", "Read a text file. Returns numbered lines. Use offset/limit for big files.",
                     {"path": {"type": "string"}, "offset": {"type": "integer", "description": "first line, 1-based"},
@@ -316,6 +337,93 @@ class Tools:
                      "note": {"type": "string", "description": "optional: key finding or current understanding"}},
                     ["steps"]),
         ]
+        s += [
+            _schema("multi_edit", "Several exact replacements in ONE file, applied in order, shown as one diff with one "
+                    "approval. Use instead of many edit_file calls on the same file.",
+                    {"path": {"type": "string"}, "edits": {"type": "array", "items": {"type": "object", "properties": {
+                        "old_text": {"type": "string"}, "new_text": {"type": "string"}, "replace_all": {"type": "boolean"}},
+                        "required": ["old_text", "new_text"]}}}, ["path", "edits"]),
+            _schema("find_files", "Find files or folders by NAME (glob like *.ps1 or part of the name) under a folder. "
+                    "Use it before guessing paths.",
+                    {"pattern": {"type": "string"}, "path": {"type": "string", "description": "folder to search (default: working directory)"},
+                     "kind": {"type": "string", "enum": ["file", "dir", "any"]}, "max_depth": {"type": "integer"},
+                     "newer_than_days": {"type": "number", "description": "only things changed in the last N days"}}, ["pattern"]),
+            _schema("outline", "The structure of a source/config file with line numbers (classes, functions, headings, "
+                    "sections) - then read only the lines you need with read_file offset/limit.",
+                    {"path": {"type": "string"}}, ["path"]),
+            _schema("git", "Read-only git for the working directory's repo: status, diff (vs last commit, incl. new "
+                    "files), log, show COMMIT, blame FILE. Changes (commit, push...) go through run_command.",
+                    {"action": {"type": "string", "enum": ["status", "diff", "log", "show", "blame"]},
+                     "target": {"type": "string", "description": "file path or commit"},
+                     "path": {"type": "string", "description": "repo folder (default: working directory)"}}, ["action"]),
+            _schema("run_tests", "Find and run the project's test suite (pytest, npm test, cargo test, go test, make test). "
+                    "Run it after code changes.",
+                    {"path": {"type": "string", "description": "project folder (default: working directory)"},
+                     "command": {"type": "string", "description": "optional: a specific test command instead of the detected one"}}),
+            _schema("docs", "Offline documentation: man pages, --help, /usr/share/doc, PowerShell Get-Help, and the "
+                    "offline libraries on the drive (Arch Wiki, DevDocs, Stack Exchange, Wikipedia - if installed). "
+                    "Use it instead of guessing options or syntax. A single command name gives its manual; words "
+                    "search everything. Use find=WORD to get only the parts of a long page that mention it.",
+                    {"query": {"type": "string"}, "find": {"type": "string"},
+                     "source": {"type": "string", "enum": ["auto", "man", "system", "library"]},
+                     "open": {"type": "string", "description": "a reference from a search result (kiwix:..., man:..., doc:...)"},
+                     "book": {"type": "string", "description": "limit library search to one book (e.g. archlinux, python)"}}),
+            _schema("package_info", "What a package/command/file is and where it came from: owning package, version, "
+                    "installed on purpose or as a dependency, repository, what depends on it, what removing or "
+                    "installing it would pull in (dry run), snap/flatpak/pip/AppImage. Read-only.",
+                    {"name": {"type": "string", "description": "package name, command name or file path"}}, ["name"]),
+            _schema("hardware_info", "Hardware details: board/BIOS, USB devices with their link speed (spots USB2 "
+                    "fallbacks), PCI devices + drivers in use, disks + SMART health, temperatures, GPU, memory, kernel "
+                    "hardware errors this boot. Read-only.",
+                    {"area": {"type": "string", "enum": ["all", "board", "usb", "pci", "disks", "sensors", "gpu", "memory", "errors"]}}),
+            _schema("net_diag", "Network diagnosis: interfaces, routes, VPN, DNS servers, and tests (router ping, DNS "
+                    "lookup, internet TCP, optional host:port). Tests ask first when Lain is offline.",
+                    {"target": {"type": "string", "description": "optional host or host:port to test"}}),
+            _schema("measure", "Measure over time instead of guessing: cpu, mem, gpu, process:NAME_OR_PID (CPU %, "
+                    "memory), dir:PATH (files/size growth per minute) - or a command run repeatedly with a number "
+                    "parsed from its output. Returns min/avg/max/stdev.",
+                    {"what": {"type": "string", "description": "cpu | mem | gpu | process:NAME | dir:PATH | command"},
+                     "command": {"type": "string", "description": "for what=command: a quick read-only command"},
+                     "pattern": {"type": "string", "description": "regex with one group for the number (default: first number)"},
+                     "seconds": {"type": "number"}, "interval": {"type": "number"}}, ["what"]),
+            _schema("job_status", "Background jobs: without id, list them; with id, its state and last output lines.",
+                    {"id": {"type": "integer"}, "lines": {"type": "integer"}}),
+            _schema("job_stop", "Stop a background job.", {"id": {"type": "integer"}}, ["id"]),
+            _schema("remember", "Save a lasting fact to your memory (encrypted in the vault, shown to you in future "
+                    "sessions): how this computer is set up (paths, services, what the user built and why), the user's "
+                    "preferences, decisions. Only stable, useful facts - not task progress. scope: machine (this "
+                    "computer) or general (the user).",
+                    {"fact": {"type": "string"}, "scope": {"type": "string", "enum": ["machine", "general"]}}, ["fact"]),
+            _schema("recall", "Search your memory for notes (all of them are not always shown).",
+                    {"query": {"type": "string"}}, ["query"]),
+            _schema("forget", "Delete memory notes containing this text (when something is no longer true).",
+                    {"text": {"type": "string"}}, ["text"]),
+            _schema("notes", "Your scratchpad for this conversation (kept out of the context until you read it; "
+                    "survives context trimming): research findings, long outputs you'll need later, sources.",
+                    {"action": {"type": "string", "enum": ["add", "read", "clear"]}, "text": {"type": "string"}}, ["action"]),
+            _schema("expect_after_reboot", "Register read-only checks to run automatically the next time Lain starts "
+                    "after a reboot (e.g. a service you set up should be active). Results are shown to the user and "
+                    "you.",
+                    {"checks": {"type": "array", "items": {"type": "object", "properties": {
+                        "what": {"type": "string"}, "command": {"type": "string", "description": "read-only command"},
+                        "expect": {"type": "string", "description": "exit0 (default) or contains:TEXT"}},
+                        "required": ["what", "command"]}}}, ["checks"]),
+            _schema("undo", "Roll back recorded changes (files restored from the app's backups, undo commands that "
+                    "were worked out before the change ran). scope: last (the last request that changed things) or "
+                    "all (this session). The user approves.",
+                    {"scope": {"type": "string", "enum": ["last", "all"]}}),
+            _schema("second_opinion", "Ask a fresh reviewer (same model, clean context, sees only the goal, your plan "
+                    "and the steps so far) for the real cause and a different approach. Use when stuck or before a "
+                    "big, risky change.",
+                    {"question": {"type": "string"}}, ["question"]),
+        ]
+        if self.vision:
+            s += [_schema("screenshot", "Take a screenshot of the whole screen and look at it.", {}),
+                  _schema("zoom", "Look closer at part of an image: crop a region (fractions 0-1 of width/height) and "
+                          "enlarge it - for small text or details.",
+                          {"path": {"type": "string"}, "x": {"type": "number"}, "y": {"type": "number"},
+                           "w": {"type": "number"}, "h": {"type": "number"}, "scale": {"type": "number"}},
+                          ["path", "x", "y", "w", "h"])]
         if self.vision:
             s.append(_schema("view_image", "Look at an image file (PNG, JPEG, WebP, GIF, BMP): screenshots, photos, "
                              "charts, scanned documents. The image is shown to you right after this call. To see the "
@@ -325,8 +433,10 @@ class Tools:
             s += [
                 _schema("web_search", "Search the web (DuckDuckGo). Returns titles, URLs and snippets.",
                         {"query": {"type": "string"}, "max_results": {"type": "integer"}}, ["query"]),
-                _schema("fetch_url", "Download a web page and return its readable text.",
-                        {"url": {"type": "string"}, "max_chars": {"type": "integer"}}, ["url"]),
+                _schema("fetch_url", "Download a web page (or PDF) and return its readable text. Long pages: use "
+                        "start to read further.",
+                        {"url": {"type": "string"}, "max_chars": {"type": "integer"},
+                         "start": {"type": "integer", "description": "character offset to continue from"}}, ["url"]),
             ]
         return s
 
@@ -478,6 +588,28 @@ class Tools:
             return args.get("url", "")
         if name == "view_image":
             return args.get("path", "")
+        if name in ("find_files",):
+            return "%s in %s" % (args.get("pattern", ""), args.get("path", "."))
+        if name in ("outline", "multi_edit", "zoom"):
+            return args.get("path", "")
+        if name == "docs":
+            return (args.get("open") or args.get("query", "")) + ("  (find: %s)" % args["find"] if args.get("find") else "")
+        if name in ("package_info",):
+            return args.get("name", "")
+        if name in ("hardware_info",):
+            return args.get("area", "all")
+        if name == "measure":
+            return "%s %s for %ss" % (args.get("what", ""), args.get("command", ""), args.get("seconds", 10))
+        if name in ("remember", "forget", "recall"):
+            return args.get("fact") or args.get("text") or args.get("query", "")
+        if name == "git":
+            return "%s %s" % (args.get("action", ""), args.get("target", ""))
+        if name in ("job_status", "job_stop"):
+            return str(args.get("id", "all"))
+        if name == "second_opinion":
+            return args.get("question", "")[:100]
+        if name == "notes":
+            return args.get("action", "")
         if name == "report_findings":
             return "%s (%d items)" % (args.get("title", ""), len(args.get("items") or []))
         if name == "update_plan":
@@ -486,7 +618,7 @@ class Tools:
         return ""
 
     # ------------------------------------------------------------------ tools
-    def t_run_command(self, command, cwd=None, timeout=DEFAULT_TIMEOUT):
+    def t_run_command(self, command, cwd=None, timeout=DEFAULT_TIMEOUT, background=False):
         try:
             timeout = max(1, min(int(timeout or DEFAULT_TIMEOUT), 3600))
         except (TypeError, ValueError):
@@ -494,9 +626,24 @@ class Tools:
         where = self.path(cwd) if cwd else self.cwd
         if where != self.cwd:
             ui.out("    " + ui.DIM + "in " + where + ui.R)
-        ok, why = self._approve("run", self._touches_self(command=command + " " + where), risk_of(command, writes=False))
+        if background and self.jobs is None:
+            background = False
+        ok, why = self._approve("run in the background" if background else "run",
+                                self._touches_self(command=command + " " + where), risk_of(command, writes=False))
         if not ok:
             return "The user declined to run this command." + (" They said: " + why if why else "")
+        jr = self.journal if self.journal and not self.journal.undoing and CHANGES.search(command) else None
+        plan = jr.command_plan(command) if jr else ([], [], [])
+        if background:
+            if not IS_WIN and re.search(r"\bsudo\b", command) and subprocess.run(
+                    ["sudo", "-n", "true"], capture_output=True).returncode != 0:
+                return ("Not started: a background job can't ask for the sudo password. Run `sudo -v` with run_command "
+                        "first (the user types the password once), then start the job again.")
+            jid = self.jobs.start(command, where)
+            if jr:
+                jr.add_command(command + "  (background job %d)" % jid, *plan, None)
+            ui.out("    " + ui.OK + "└ started background job %d - Lain can keep working (job_status %d)" % (jid, jid) + ui.R)
+            return "Started background job %d. Check it with job_status (id %d); it keeps running while you work." % (jid, jid)
         if IS_WIN:
             argv = ["powershell.exe", "-NoProfile", "-Command",
                     "[Console]::OutputEncoding=[Text.Encoding]::UTF8; " + command]
@@ -601,8 +748,40 @@ class Tools:
         if code not in (0, None) and not nomatch and "&&" in command:
             note += ("\nNote: this command line uses &&, so every command after the one that failed did NOT run - "
                      "their results are missing, not empty. Run independent checks separately (or join them with ;).")
+        if jr:
+            note += self._journal_command(jr, command, plan, code)
         res = "exit code: %s%s\n" % (code, (" (" + status + ")") if status else "")
         return (res + clip("\n".join(chunks)) if chunks else res + "(no output)") + note
+
+    def _journal_command(self, jr, command, plan, code):
+        """Record a finished command: keep only file backups of files that really changed, then check them."""
+        import filecmp
+        files, undo, notes = plan
+        kept, note = [], ""
+        for f in files:
+            p = f["path"]
+            if not f.get("existed"):
+                if os.path.lexists(p):
+                    kept.append(f)
+                continue
+            b = f.get("backup")
+            try:
+                same = b and os.path.isfile(b) and os.path.isfile(p) and filecmp.cmp(b, p, shallow=False)
+            except OSError:
+                same = False
+            if same:
+                try:
+                    os.remove(b)
+                    jr.used -= f.get("bytes", 0)
+                except OSError:
+                    pass
+                continue
+            kept.append(f)
+        jr.add_command(command, kept, undo, notes, code)
+        for f in kept[:3]:
+            if os.path.isfile(f["path"]):
+                note += self._check(f["path"])
+        return note
 
     def t_read_file(self, path, offset=1, limit=400):
         p = self.path(path)
@@ -647,11 +826,14 @@ class Tools:
         ok, why = self._approve("write", self._touches_self(path=p), _file_risk(p, content))
         if not ok:
             return "The user declined this write." + (" They said: " + why if why else "")
+        entry = self.journal.file_entry(p, "write") if self.journal else None
         os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
         with open(p, "w", encoding="utf-8", newline="") as f:
             f.write(content)
+        if entry:
+            self.journal.add(entry)
         ui.out("    " + ui.OK + "└ wrote " + p + ui.R)
-        return "Wrote %d bytes to %s" % (len(content.encode()), p)
+        return "Wrote %d bytes to %s" % (len(content.encode()), p) + self._check(p, content)
 
     def t_edit_file(self, path, old_text, new_text, replace_all=False):
         p = self.path(path)
@@ -669,10 +851,52 @@ class Tools:
         ok, why = self._approve("edit", self._touches_self(path=p), _file_risk(p, new_text))
         if not ok:
             return "The user declined this edit." + (" They said: " + why if why else "")
+        entry = self.journal.file_entry(p, "edit") if self.journal else None
         with open(p, "w", encoding="utf-8", newline="") as f:
             f.write(new)
+        if entry:
+            self.journal.add(entry)
         ui.out("    " + ui.OK + "└ edited %s (+%d -%d)" % (p, a, r) + ui.R)
-        return "Edited %s (%d replacement%s)" % (p, n if replace_all else 1, "s" if replace_all and n > 1 else "")
+        return "Edited %s (%d replacement%s)" % (p, n if replace_all else 1,
+                                                "s" if replace_all and n > 1 else "") + self._check(p, new)
+
+    def _check(self, p, text=None):
+        """Automatic syntax/config check after a change (the app's, not the model's)."""
+        note = checks.check_note(p, text)
+        if note:
+            ok = "FAILED" not in note
+            ui.out("    " + (ui.OK + "✓ " if ok else ui.RED + "✗ ") + note.strip().split("\n")[0].strip("[]") + ui.R)
+        return note
+
+    def t_multi_edit(self, path, edits):
+        p = self.path(path)
+        locked = self._self_locked(p)
+        if locked:
+            return locked
+        if not isinstance(edits, list) or not edits:
+            return "Error: edits must be a non-empty list of {old_text, new_text}."
+        text = open(p, encoding="utf-8", errors="replace").read()
+        new = text
+        for i, e in enumerate(edits, 1):
+            if not isinstance(e, dict) or "old_text" not in e or "new_text" not in e:
+                return "Error: edit %d needs old_text and new_text." % i
+            n = new.count(e["old_text"])
+            if n == 0:
+                return "Error: edit %d: old_text not found (after applying the edits before it). Nothing was changed." % i
+            if n > 1 and not e.get("replace_all"):
+                return "Error: edit %d: old_text appears %d times - add context or set replace_all. Nothing was changed." % (i, n)
+            new = new.replace(e["old_text"], e["new_text"]) if e.get("replace_all") else new.replace(e["old_text"], e["new_text"], 1)
+        a, r = self._show_diff(text, new, p)
+        ok, why = self._approve("edit", self._touches_self(path=p), _file_risk(p, "\n".join(e["new_text"] for e in edits)))
+        if not ok:
+            return "The user declined these edits." + (" They said: " + why if why else "")
+        entry = self.journal.file_entry(p, "edit") if self.journal else None
+        with open(p, "w", encoding="utf-8", newline="") as f:
+            f.write(new)
+        if entry:
+            self.journal.add(entry)
+        ui.out("    " + ui.OK + "└ edited %s (%d edits, +%d -%d)" % (p, len(edits), a, r) + ui.R)
+        return "Edited %s (%d edits applied)" % (p, len(edits)) + self._check(p, new)
 
     def t_list_dir(self, path=".", depth=1):
         root = self.path(path)
@@ -1086,12 +1310,249 @@ $u = Get-HotFix | Sort-Object InstalledOn -Descending | Select-Object -First 1
                          "[Console]::OutputEncoding=[Text.Encoding]::UTF8; " + ps], timeout=90).strip() \
             or "Couldn't read the security overview (PowerShell gave no output)."
 
+    # ------------------------------------------------------------------ 1.4 tools
+    def t_find_files(self, pattern, path=".", kind="file", max_depth=6, newer_than_days=None):
+        r = devtools.find_files(self.path(path), pattern, max(1, min(int(max_depth or 6), 12)), kind or "file",
+                                newer_than_days=newer_than_days)
+        ui.out("    " + ui.DIM + "└ %d found" % max(0, r.count("\n") - (1 if r.startswith("No ") else 0)) + ui.R)
+        return r
+
+    def t_outline(self, path):
+        r = devtools.outline(self.path(path))
+        ui.out("    " + ui.DIM + "└ %d entries" % max(0, r.count("\n")) + ui.R)
+        return r
+
+    def t_git(self, action="status", target="", path=None):
+        r = devtools.git_info(self.path(path) if path else self.cwd, action, target)
+        ui.out("    " + ui.DIM + "└ done" + ui.R)
+        return r
+
+    def t_run_tests(self, path=None, command=None):
+        where = self.path(path) if path else self.cwd
+        if command:
+            cmd, why, root = command, "given", where
+        else:
+            cmd, why, root = devtools.detect_tests(where)
+            if not cmd:
+                return "Not run: " + why
+        ui.out("    " + ui.DIM + "test command (%s): %s" % (why, cmd) + ui.R)
+        res = self.t_run_command(cmd, cwd=root, timeout=900)
+        return res + "\n[tests: %s]" % ("PASSED" if res.startswith("exit code: 0") else "FAILED or didn't run - read the output above")
+
+    def t_docs(self, query="", find="", source="auto", open=None, book=""):
+        if not self.docs:
+            return "Error: docs aren't available in this session."
+        with ui.Spinner("looking it up in the offline docs"):
+            r = self.docs.lookup(query, source or "auto", find, open or "", book)
+        ui.out("    " + ui.DIM + "└ %s" % ui.human(len(r)) + ui.R)
+        return r
+
+    def t_package_info(self, name):
+        with ui.Spinner("looking up the package"):
+            r = systools.package(name)
+        ui.out("    " + ui.DIM + "└ done" + ui.R)
+        return r
+
+    def t_hardware_info(self, area="all"):
+        with ui.Spinner("reading hardware details"):
+            r = systools.hardware(area)
+        ui.out("    " + ui.DIM + "└ done" + ui.R)
+        return r
+
+    def t_net_diag(self, target=""):
+        probes = self.online
+        if not probes:
+            ui.out("    " + ui.DIM + "Lain is offline: active tests would ping your router, look up example.com and "
+                   "connect to 1.1.1.1%s" % (" and " + target if target else "") + ui.R)
+            probes, _ = self._approve("test the network")
+        with ui.Spinner("checking the network"):
+            r = systools.network(target, probes)
+        ui.out("    " + ui.DIM + "└ done" + ui.R)
+        return r
+
+    def t_measure(self, what, command="", pattern="", seconds=10, interval=1):
+        try:
+            seconds = max(1.0, min(float(seconds or 10), 600))
+            interval = max(0.1, min(float(interval or 1), 60))
+        except (TypeError, ValueError):
+            seconds, interval = 10.0, 1.0
+        stop = lambda: self.halt
+        if (what or "").strip().lower() == "command" or command:
+            if not command:
+                return "Error: what=command needs a command."
+            ok, why = self._approve("run repeatedly for %ds" % seconds, self._touches_self(command=command),
+                                    risk_of(command, writes=False))
+            if not ok:
+                return "The user declined." + (" They said: " + why if why else "")
+            vals, durs, last = [], [], ""
+            t_end = time.time() + seconds
+            try:
+                with ui.Spinner("measuring for %ds" % seconds) as sp:
+                    while time.time() < t_end and not self.halt:
+                        t0 = time.time()
+                        r = subprocess.run(["powershell.exe", "-NoProfile", "-Command", command] if IS_WIN else ["bash", "-c", command],
+                                           capture_output=True, text=True, errors="replace", timeout=max(10, interval * 5),
+                                           stdin=subprocess.DEVNULL)
+                        durs.append(time.time() - t0)
+                        last = (r.stdout + r.stderr).strip()
+                        v = systools.parse_number(last, pattern)
+                        if v is not None:
+                            vals.append(v)
+                        sp.detail = "%d samples" % len(vals)
+                        time.sleep(max(0, interval - (time.time() - t0)))
+            except KeyboardInterrupt:
+                pass
+            except subprocess.TimeoutExpired:
+                return "Error: the command took too long for repeated measurement."
+            if not vals:
+                return "No number found in the output (last output: %s). Give a pattern with one (group)." % last[:300]
+            return ("%s over %.0fs: %s\none run of the command takes %.3fs on average (so samples can't be closer than "
+                    "that)\nsamples: %s" % (command, seconds, systools._stats(vals, ""), sum(durs) / len(durs),
+                                            " ".join("%g" % v for v in vals[:120])))
+        try:
+            with ui.Spinner("measuring %s for %ds" % (what, seconds)):
+                r = systools.measure_preset(what, seconds, interval, stop)
+        except KeyboardInterrupt:
+            return "Stopped by the user."
+        ui.out("    " + ui.DIM + "└ " + r.split("\n")[0][:ui.cols() - 8] + ui.R)
+        return r
+
+    def t_job_status(self, id=None, lines=30):
+        if not self.jobs:
+            return "No background jobs in this session."
+        r = self.jobs.status(id, lines)
+        ui.out("    " + ui.DIM + "└ " + r.split("\n")[0][:ui.cols() - 8] + ui.R)
+        return r
+
+    def t_job_stop(self, id):
+        return self.jobs.stop(id) if self.jobs else "No background jobs."
+
+    def t_remember(self, fact, scope="machine"):
+        if not self.memory:
+            return "Error: memory isn't available."
+        r = self.memory.add(fact, scope)
+        ui.out("    " + ui.ART + "◇ " + r + ui.R)
+        return r
+
+    def t_recall(self, query):
+        if not self.memory:
+            return "Error: memory isn't available."
+        hits = self.memory.search(query)
+        ui.out("    " + ui.DIM + "└ %d notes" % len(hits) + ui.R)
+        return "\n".join("[%s] %s" % (s, l) for s, l in hits) or "No notes match %r." % query
+
+    def t_forget(self, text):
+        if not self.memory:
+            return "Error: memory isn't available."
+        n = self.memory.forget(text)
+        ui.out("    " + ui.ART + "◇ forgot %d note%s" % (n, "" if n == 1 else "s") + ui.R)
+        return "Deleted %d note(s) containing %r." % (n, text)
+
+    def t_notes(self, action, text=""):
+        if not self.notes_file:
+            return "Error: notes aren't available."
+        if action == "add":
+            if not str(text).strip():
+                return "Error: nothing to add."
+            with open(self.notes_file, "a", encoding="utf-8") as f:
+                f.write("\n## %s\n%s\n" % (time.strftime("%H:%M"), str(text).strip()))
+            ui.out("    " + ui.DIM + "└ noted (%s)" % ui.human(os.path.getsize(self.notes_file)) + ui.R)
+            return "Added to your notes."
+        if action == "clear":
+            open(self.notes_file, "w").close()
+            return "Notes cleared."
+        try:
+            return clip(open(self.notes_file, encoding="utf-8").read()) or "(no notes yet)"
+        except OSError:
+            return "(no notes yet)"
+
+    def t_expect_after_reboot(self, checks):
+        if not self.memory:
+            return "Error: memory isn't available."
+        if not isinstance(checks, list) or not checks:
+            return "Error: checks must be a non-empty list of {what, command, expect}."
+        clean = []
+        for c in checks[:15]:
+            if not isinstance(c, dict) or not c.get("command"):
+                return "Error: each check needs what and command."
+            if CHANGES.search(c["command"]) or risk_of(c["command"], writes=False):
+                return "Error: %r changes things - after-reboot checks must be read-only." % c["command"]
+            clean.append({"what": str(c.get("what", c["command"]))[:120], "command": c["command"],
+                          "expect": str(c.get("expect") or "exit0")})
+        self.memory.set_pending(clean)
+        for c in clean:
+            ui.out("    " + ui.ART + "◇ after reboot: " + c["what"] + ui.R)
+        return "Saved %d check(s). They run when Lain next starts after a reboot." % len(clean)
+
+    def t_undo(self, scope="last"):
+        if not self.journal:
+            return "Error: no change journal in this session."
+        j = self.journal
+        if scope == "all":
+            entries = [e for e in j.entries if not e["undone"]]
+        else:
+            req = j.last_request_with_changes()
+            entries = j.of_request(req) if req is not None else []
+        if not entries:
+            return "Nothing recorded to undo."
+        ui.out("    " + ui.WARN + "undo these changes:" + ui.R)
+        for e in entries:
+            ui.out("      " + j.describe(e))
+            for u in e.get("undo") or []:
+                ui.out("        " + ui.DIM + "-> " + u + ui.R)
+        ok, why = self._approve("undo")
+        if not ok:
+            return "The user declined the undo." + (" They said: " + why if why else "")
+
+        def run(cmd):                                 # j.undo() keeps journaling off while it runs these
+            r = self.t_run_command(cmd)
+            return r.startswith("exit code: 0"), r
+        was_auto, self.auto = self.auto, True        # the list was approved as a whole
+        try:
+            lines = j.undo(entries, run)
+        finally:
+            self.auto = was_auto
+        for l in lines:
+            ui.out("    " + l)
+        return "Undo results:\n" + "\n".join(lines)
+
+    def t_second_opinion(self, question):
+        if not self.second_opinion:
+            return "Error: not available."
+        return self.second_opinion(question)
+
+    def t_screenshot(self):
+        if not self.scratch:
+            return "Error: no scratch folder."
+        ok, why = self._approve("take a screenshot (only Lain sees it; it stays in RAM)")
+        if not ok:
+            return "The user declined the screenshot." + (" They said: " + why if why else "")
+        dest = os.path.join(self.scratch, "screen-%s.png" % time.strftime("%H%M%S"))
+        with ui.Spinner("taking a screenshot"):
+            ok, msg = systools.screenshot(dest)
+        if not ok:
+            return "Error: " + msg
+        return self.t_view_image(dest)
+
+    def t_zoom(self, path, x, y, w, h, scale=2):
+        src = self.path(path)
+        if not os.path.isfile(src):
+            return "Error: no such image: %s" % src
+        dest = os.path.join(self.scratch or os.path.dirname(src), "zoom-%s.png" % time.strftime("%H%M%S"))
+        try:
+            ok, msg = systools.crop_zoom(src, dest, float(x), float(y), float(w), float(h), scale)
+        except (TypeError, ValueError):
+            return "Error: x, y, w, h must be numbers between 0 and 1."
+        if not ok:
+            return "Error: " + msg
+        return self.t_view_image(dest)
+
     def t_web_search(self, query, max_results=8):
         r = web.web_search(query, max_results)
         ui.out("    " + ui.DIM + "└ %d results" % r.count("\n   http") + ui.R)
         return r
 
-    def t_fetch_url(self, url, max_chars=15000):
-        r = web.fetch_url(url, max_chars)
+    def t_fetch_url(self, url, max_chars=15000, start=0):
+        r = web.fetch_url(url, max_chars, start, self.scratch)
         ui.out("    " + ui.DIM + "└ %s of text" % ui.human(len(r)) + ui.R)
         return r

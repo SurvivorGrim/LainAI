@@ -42,6 +42,19 @@ Each job comes with its own working instructions. Lain does only what you asked 
 worked. A loop breaker stops her from repeating failed attempts. She won't edit her own running
 copy unless you unlock it with `/selfedit`.
 
+The app also does things the model can't skip:
+
+- **Change journal and `/undo`.** Every file Lain changes is backed up first. For commands, the undo is
+  worked out from the real state before they run. `/changes` lists the changes and `/undo` rolls them back.
+- **Automatic checks** after each edit: Python, JSON, shell, PowerShell, systemd units, sudoers, sshd, fstab, sysctl and more.
+- **Memory** in the vault: how each computer is set up and your preferences, carried into the next session.
+- **Offline docs**: man pages, `--help`, and downloadable libraries (Arch Wiki, DevDocs, Stack Exchange,
+  Wikipedia) through [Kiwix](https://kiwix.org).
+- **Tools for real evidence**: measurements over time, hardware (including USB link speeds), network,
+  package origin, security overview, git, test runner, background jobs, screenshots and zoom.
+- **Guard rails**: risky changes always ask, even in auto mode. Lain warns when started as root, and a
+  second opinion with a fresh context helps when she's stuck.
+
 ## Install
 
 ### Before you install
@@ -143,6 +156,7 @@ checks for newer models, the llama.cpp engine and `age`. Your vault, models, quo
 - Fully offline unless you choose to connect for research. Web access blocks local-network addresses. No telemetry, no accounts.
 - The engines only listen on `127.0.0.1`, and the chat engine needs a random key for each session.
 - Vault: [age](https://github.com/FiloSottile/age) encryption (scrypt + X25519 + ChaCha20-Poly1305). The passphrase is never stored, so a lost passphrase can't be recovered.
+- Memory, the change journal (with its backups) and notes live inside the encrypted vault.
 - Lain asks before running commands or changing files. `/auto` turns the prompts off. Ctrl+C stops a running command, or acts as the emergency brake while she's answering. The model stays loaded either way.
 
 ## Supported systems
@@ -158,6 +172,8 @@ Lain AI bundles or downloads the following. Each keeps its own license:
 [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp) (MIT),
 [age](https://github.com/FiloSottile/age) (BSD-3-Clause),
 [python-build-standalone](https://github.com/astral-sh/python-build-standalone) (Python license),
-the [EFF long wordlist](https://www.eff.org/dice) (CC BY 3.0) for passphrases.
+the [EFF long wordlist](https://www.eff.org/dice) (CC BY 3.0) for passphrases,
+[kiwix-tools](https://github.com/kiwix/kiwix-tools) (GPL-3.0) for the offline library. Library content keeps
+its own license (Wikipedia and Stack Exchange: CC BY-SA; Arch Wiki: GFDL; DevDocs: per project).
 The models come from their Hugging Face pages (Qwen, Gemma, FLUX, Z-Image and others, listed in `models.conf` / `images.conf`).
 Check each model's license before using it commercially.

@@ -2,6 +2,7 @@
 web_search uses DuckDuckGo's HTML page; fetch_url returns readable text. Local/LAN
 addresses are refused so web content can't steer the AI into your network."""
 import html
+import os
 import ipaddress
 import re
 import socket
@@ -28,13 +29,38 @@ class SafeRedirect(urllib.request.HTTPRedirectHandler):
 OPENER = urllib.request.build_opener(SafeRedirect)
 
 
-def http_get(url, data=None, limit=3_000_000):
+def http_get(url, data=None, limit=3_000_000, raw=False):
     check_public(url)
     req = urllib.request.Request(url, data=data, headers={
         "User-Agent": UA, "Accept-Language": "en-US,en;q=0.9"})
     with OPENER.open(req, timeout=25) as r:
-        raw = r.read(limit)
-        return raw.decode(r.headers.get_content_charset() or "utf-8", "replace"), r.headers.get_content_type()
+        body = r.read(limit)
+        if raw:
+            return body, r.headers.get_content_type()
+        return body.decode(r.headers.get_content_charset() or "utf-8", "replace"), r.headers.get_content_type()
+
+
+def _pdf_text(data, scratch):
+    """PDF -> text with the computer's pdftotext (poppler-utils), if it has one."""
+    import shutil
+    import subprocess
+    import tempfile
+    exe = shutil.which("pdftotext")
+    if not exe:
+        return None
+    fd, path = tempfile.mkstemp(suffix=".pdf", dir=scratch or None)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        r = subprocess.run([exe, "-layout", "-enc", "UTF-8", path, "-"], capture_output=True, timeout=60)
+        return r.stdout.decode("utf-8", "replace")
+    except (OSError, subprocess.SubprocessError):
+        return None
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
 
 
 def strip_tags(s):
@@ -65,16 +91,25 @@ def web_search(query, max_results=8):
     return NOTE + "\n".join(out)
 
 
-def fetch_url(url, max_chars=15000):
+def fetch_url(url, max_chars=15000, start=0, scratch=None):
     max_chars = max(1000, min(int(max_chars or 15000), 50000))
-    body, ctype = http_get(url)
-    if "html" in ctype:
-        body = re.sub(r"(?is)<(script|style|noscript|svg|head)\b.*?</\1>", " ", body)
-        body = re.sub(r"(?i)<br\s*/?>|</(p|div|h[1-6]|li|tr|section|article)>", "\n", body)
-        body = strip_tags(body)
-    elif not (ctype.startswith("text/") or "json" in ctype or "xml" in ctype):
-        return f"Unsupported content type: {ctype}"
+    start = max(0, int(start or 0))
+    data, ctype = http_get(url, limit=40_000_000, raw=True)
+    if ctype == "application/pdf" or data[:5] == b"%PDF-":
+        body = _pdf_text(data, scratch)
+        if body is None:
+            return "This is a PDF and this computer has no pdftotext to read it (Linux: sudo apt install poppler-utils)."
+    else:
+        body = data[:3_000_000].decode("utf-8", "replace")
+        if "html" in ctype:
+            body = re.sub(r"(?is)<(script|style|noscript|svg|head)\b.*?</\1>", " ", body)
+            body = re.sub(r"(?i)<br\s*/?>|</(p|div|h[1-6]|li|tr|section|article)>", "\n", body)
+            body = strip_tags(body)
+        elif not (ctype.startswith("text/") or "json" in ctype or "xml" in ctype):
+            return f"Unsupported content type: {ctype}"
     body = re.sub(r"[ \t\r\f\v]+", " ", body)
     body = re.sub(r"\n\s*\n+", "\n\n", body).strip()
-    more = f"\n\n[truncated, {len(body)} chars total]" if len(body) > max_chars else ""
-    return NOTE + body[:max_chars] + more
+    part = body[start:start + max_chars]
+    more = f"\n\n[showing characters {start}-{start + len(part)} of {len(body)}; continue with start={start + len(part)}]" \
+        if start + max_chars < len(body) or start else ""
+    return NOTE + part + more

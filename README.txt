@@ -13,6 +13,8 @@ What happens
   3. Pick a job and size: a number, or c / s / r / v / i for the recommended Coding / SysAdmin /
      Research / Vision / Image model (Enter = recommended Coding). Then answer y or n to "Connect to the Wired for online access?".
      d downloads anything this machine needs that isn't on the drive yet.
+     l = offline library: documentation Lain can search without internet (Arch Wiki, developer
+     docs, Stack Exchange, Wikipedia), checksum-verified from the Kiwix catalog.
   4. Lain loads the model with live progress (reading from the drive, GPU placement,
      context memory) and tells you how much of it runs on the GPU.
   5. Chat in the terminal. Lain can run commands, read/write/edit files, search, and
@@ -27,6 +29,9 @@ Chat commands
   /selfedit (unlock/lock Lain changing her own running code - locked by default)
   /plan (show Lain's checklist for the current task)
   /clean (delete leftover backups/cache in app/)
+  /changes (everything Lain changed this session)  /undo [all] (roll back the last request / all)
+  /memory (what Lain remembers about you and this computer; /memory d N deletes, /memory + TEXT adds)
+  /jobs (background jobs)  /notes (Lain's scratchpad for this conversation)
   Multi-line: just paste it (it arrives as one message), end a line with \  or wrap text in """ lines.
   Ctrl+C while a command runs: stops just that command (a live line shows how long it has
     been running and how long since it last printed anything). Then Enter = Lain carries on,
@@ -44,6 +49,18 @@ How Lain works (every job)
   - Bigger tasks get a visible checklist (/plan). In Coding and SysAdmin, before her final answer
     she double-checks once: every request verified with evidence, test leftovers cleaned up,
     survives a restart - then reports what changed and how to undo it.
+  - Every change is recorded by the app: files are backed up before Lain changes them, and for
+    commands (systemctl, sysctl, chmod, mv, apt, ufw...) the undo is worked out from the real state
+    before they run. /changes lists them, /undo rolls them back. Her final report uses this record.
+  - Files she writes are checked automatically (Python, JSON, TOML, XML, shell, PowerShell, YAML,
+    systemd units, sudoers, sshd_config, fstab, sysctl): a broken edit is caught at once.
+  - Memory: she saves lasting facts (how this computer is set up, your preferences) in the vault
+    and sees them next session. Things she set up to survive a reboot are checked automatically
+    the next time she starts after one.
+  - When she's stuck, a fresh reviewer (same model, clean context) looks at the goal and what failed.
+  - Long conversations are summarised instead of forgotten when the context fills up.
+  - Risky changes (kernel settings, firewall, bootloader, disks, account locks, downloads run from
+    the internet...) always ask, even in /auto, and say why. Started with sudo, she warns first.
   - SysAdmin works in phases: survey everything involved, explain the cause, design one clean
     fix, build small and measure, make it last, clean up what it replaced, report.
   - Self-edit lock: she won't modify this drive's running copy of herself. When you talk about
@@ -69,7 +86,9 @@ Image studio (menu i)
 Privacy & security
   - Nothing leaves the machine unless you connect to the Wired (web search/fetch only;
     local network addresses are blocked). No telemetry, no accounts.
-  - The engine only listens on 127.0.0.1 and requires a random per-session key.
+  - The engine only listens on 127.0.0.1 and requires a random per-session key. The docs server
+    (kiwix-serve) also only listens on 127.0.0.1.
+  - Memory, the change journal (with its file backups) and notes are inside the vault.
   - Vault (vault/vault.age, age: scrypt + X25519 + ChaCha20-Poly1305) holds your files
     and conversations. While unlocked it lives in RAM on Linux (/dev/shm) and in
     %TEMP%\LainAI on Windows. The passphrase is never stored; lost = unrecoverable.
@@ -83,4 +102,5 @@ Layout
   app/        Lain itself (Python)          runtime/   portable Python (linux, win)
   engine/     llama.cpp builds              bin/       age (encryption)
   models/     AI models + SHA256SUMS        data/      wordlists for passphrases
+  library/    offline docs (.zim)           engine/kiwix/  kiwix-serve (linux, win)
   art/splash.txt, quotes.txt                customize freely

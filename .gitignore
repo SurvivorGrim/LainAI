@@ -21,6 +21,8 @@ engine/
 runtime/
 bin/
 vault/
+library/
+*.zim
 *.gguf
 *.safetensors
 *.age
