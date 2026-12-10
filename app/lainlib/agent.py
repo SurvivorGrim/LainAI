@@ -14,7 +14,7 @@ import urllib.request
 import zlib
 
 from . import ui
-from .tools import load_image, image_message, CHANGES
+from .tools import load_image, image_message, CHANGES, kills_engine, ENGINE_KILL_REFUSAL
 from .flow import Flow, classify, wants_proposal, PHASES
 
 HELP = [
@@ -975,6 +975,10 @@ class Agent:
         if name == "hypothesis":
             return f.t_hypothesis(**args)
         if name == "change_plan":
+            pid = self.tools.engine_pid
+            for n, s in enumerate(args.get("steps") or [], 1):
+                if isinstance(s, dict) and kills_engine(" ".join(str(s.get(k, "")) for k in ("action", "rollback")), pid):
+                    return "Error: step %d is not allowed. %s Revise the plan without it." % (n, ENGINE_KILL_REFUSAL % pid)
             return f.t_change_plan(**args)
         if name == "research":
             return self.flow_research(args.get("question", ""))

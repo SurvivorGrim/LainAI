@@ -5,6 +5,15 @@ The version lives in the `VERSION` file. When `VERSION` on the `main` branch is 
 Lain offers the update at start-up (and in menu `u`), showing the short summary at the top of that
 version's section below.
 
+## 2.0.6 (2026-12-10)
+
+Lain can no longer shut down her own engine mid-task.
+
+- Commands and plan steps that would stop Lain's own llama-server (`kill <its pid>`, `pkill`/`killall`/`taskkill`/
+  `Stop-Process` on llama-server) are now refused outright instead of asking. Before, the user could approve it,
+  and the session ended halfway through. Lain is pointed to generate_images for pictures, or gives the user the
+  command to run themselves after closing Lain.
+
 ## 2.0.5 (2026-12-10)
 
 Lain can draw pictures for a task, waits for long jobs properly, and gets out of analysis loops when you want action.

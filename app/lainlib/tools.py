@@ -261,6 +261,19 @@ def _file_risk(path, content):
     return risk_of(path + ("\n" + content if sysconf else ""))
 
 
+def kills_engine(text, pid=None):
+    """Would this command (or plan step) stop Lain's own chat engine? That always ends the session mid-task."""
+    if not re.search(r"\b(kill|pkill|killall|taskkill|Stop-Process)\b", text or "", re.I):
+        return False
+    return bool(re.search(r"llama[-_]server", text, re.I) or (pid and re.search(r"(?<![\d.])%d(?![\d.])" % pid, text)))
+
+
+ENGINE_KILL_REFUSAL = (
+    "Refused: that stops your own engine (llama-server pid %s) - you'd die mid-task and the session ends. To free the "
+    "graphics card for pictures use generate_images (the app pauses you and brings you back). For the user's own GPU "
+    "program, don't run it yourself: give them the exact command to run after they close Lain (/quit), and stop.")
+
+
 _HEREDOC_FILE = re.compile(r"\b(cat|tee)\b[^\n|;&]*(>\s*[^\s<>&|;]+[^\n|;&]*<<|<<-?\s*['\"]?\w+['\"]?[^\n]*?(>\s*[^\s&]|\btee\s+\S))")
 
 
@@ -796,6 +809,9 @@ class Tools:
             return ("Not run: you're in the %s phase, which is read-only, and this command would change something "
                     "(even a test that sets, loads, saves, restarts or writes counts). Find out with read-only "
                     "commands; put any change in the plan." % self.flow.phase)
+        if kills_engine(command, self.engine_pid):
+            ui.out("    " + ui.WARN + "refused: that would kill Lain's own engine" + ui.R)
+            return "Not run. " + ENGINE_KILL_REFUSAL % self.engine_pid
         if background and self.jobs is None:
             background = False
         ok, why = self._approve("run in the background" if background else "run",
@@ -1641,6 +1657,8 @@ $u = Get-HotFix | Sort-Object InstalledOn -Descending | Select-Object -First 1
         if (what or "").strip().lower() == "command" or command:
             if not command:
                 return "Error: what=command needs a command."
+            if kills_engine(command, self.engine_pid):
+                return "Not run. " + ENGINE_KILL_REFUSAL % self.engine_pid
             ok, why = self._approve("run repeatedly for %ds" % seconds, self._touches_self(command=command),
                                     risk_of(command, writes=False))
             if not ok:
