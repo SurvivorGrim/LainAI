@@ -5,6 +5,36 @@ The version lives in the `VERSION` file. When `VERSION` on the `main` branch is 
 Lain offers the update at start-up (and in menu `u`), showing the short summary at the top of that
 version's section below.
 
+## 2.0.5 (2026-12-10)
+
+Lain can draw pictures for a task, waits for long jobs properly, and gets out of analysis loops when you want action.
+
+- **New tool: generate_images.** In SysAdmin and Coding modes Lain draws pictures with the image models on the
+  drive and saves them where the task needs them. You approve the list first. The app pauses the chat model while
+  the graphics card draws, then brings it back in the same conversation. Before, she said she couldn't make images
+  and tried to install other generators.
+- **Plan approval accepts what people type.** `a`, `ok`, `go for it` and similar now approve the plan. Short input
+  that isn't clear asks again instead of counting as a rejection.
+- **Waiting for background jobs.** `job_status` takes `wait=SECONDS` and returns as soon as the job finishes.
+  Commands that only sleep are refused, and waiting no longer uses up a phase's step budget. Executing a long
+  plan gets a step budget that fits the plan.
+- **Hints change course.** After you type a hint at a check-in, Lain first says what it changes, then acts on it.
+- **Diagnosis can't trap you.** Several hypotheses can be supported when several things contribute, what you told
+  her counts as evidence, and hypotheses that can't be tested can be marked `untested`. Saying "just do it" or
+  "you're going in circles" during analysis skips to the plan (you still approve it). A request that already
+  includes the fix starts as a change task instead of a troubleshooting one.
+- **Success checks.** `contains:` ignores spacing, case and punctuation (`nonblank` matches `non-blank`). New
+  `ask:` criteria show you the output and ask you, for things only a person can judge, like how pictures look. You
+  can type a note at the "didn't meet the criteria" prompt and it reaches Lain. Plans are rejected when a check
+  puts `~/` inside quotes, where it isn't expanded.
+- **Runaway output is stopped.** When Lain starts repeating the same lines over and over, the app stops the
+  response and asks her to write it shorter, instead of letting it run on for minutes and fail.
+- **Files are written with write_file.** Writing a file through a shell heredoc is refused, so every file change
+  shows a diff, keeps a backup for /undo and is syntax-checked.
+- **Engine key hidden.** Lain's own engine key is masked in command output (e.g. a process list).
+- **New conversations.** Starting with "continue..." in a fresh conversation reminds you that /resume brings back
+  the earlier one.
+
 ## 2.0.4 (2026-12-10)
 
 Fix: saying "continue" when Lain runs over a phase's step budget no longer makes her ask again after every step.

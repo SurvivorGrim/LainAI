@@ -4,12 +4,14 @@ import getpass
 import glob
 import json
 import os
+import random
 import re
 import shutil
 import socket
 import time
 import urllib.error
 import urllib.request
+import zlib
 
 from . import ui
 from .tools import load_image, image_message, CHANGES
@@ -107,7 +109,8 @@ CORE_RULES = [
     "- Changing things: edit_file / multi_edit (one file, several edits, one approval). Every change is recorded "
     "by the app with a backup and checked automatically; an [auto-check FAILED] note means your change broke the "
     "file - fix that first. The user can roll back with /undo (you can too, with undo, when they ask).",
-    "- Long work: run_command with background=true for installs/builds/downloads, then job_status.",
+    "- Long work: run_command with background=true for installs/builds/downloads, then job_status with wait=SECONDS "
+    "(it returns when the job is done) - never sleep commands.",
     "- Remembering: when you learn a lasting fact about this computer or the user (where something is installed, "
     "what a service is for, a preference, a decision) save it with remember. Don't save task progress or guesses. "
     "If a note turns out wrong, forget it. For long research or outputs you'll need later in this conversation, "
@@ -290,6 +293,22 @@ MATERIAL_MIN = 600         # a user message this long is pasted material (a post
 TRACK_DONE = {"troubleshoot": "troubleshooting", "change": "change", "review": "review"}
 
 
+_GET_ON = re.compile(r"\b(just (do|make|generate|build|fix|run|write|go|change|try)|(hell|endless) ?loop|"
+                     r"going (round )?in circles|stop (analy[sz]\w*|investigat\w*|diagnos\w*|plann\w*|looping)|"
+                     r"skip (the )?(analysis|investigat\w*|diagnos\w*|research)|enough (analysis|investigating))\b", re.I)
+_CONTINUE = re.compile(r"^\W*(continue|resume|keep going|pick up|carry on|back to)\b", re.I)
+_GIVEN_FIX = re.compile(r"(^|\n)\s*(\*\*)?(fix|the fix|solution|how to fix( it)?)(\*\*)?\s*:|\bthe fix is\b", re.I)
+_APPROVE = re.compile(r"^\s*(y|yes|yep|yeah|ok|okay|a|approve[d]?|go|go ahead|go for it|do it|sure|lgtm|"
+                      r"looks good)\s*[.!]*\s*$", re.I)
+
+
+def _looping(text):
+    """Runaway generation: the last ~12k characters are one block repeated over and over. Normal code, prose and
+    data tables compress to 25%+ of their size; a repeating loop to under 10%."""
+    tail = text[-12000:].encode("utf-8", "replace")
+    return len(tail) >= 8000 and len(zlib.compress(tail, 6)) < 0.10 * len(tail)
+
+
 def _text_of(content):
     """Message content as plain text (content may be a list of text/image parts)."""
     if isinstance(content, list):
@@ -329,6 +348,7 @@ class Agent:
         t.flow_tool = self.flow_tool
         if self.pick.get("job") in ("SysAdmin", "Coding"):
             t.escalate = self.escalate
+            t.image_gen = self.generate_images
         t.scratch = t.scratch or getattr(self.vault, "tmp", None)
         stamp = os.path.basename(self.session_file)[:-5]
         for what, make in (
@@ -412,7 +432,12 @@ class Agent:
             "- Vision: you can see images. The user attaches them with /image; you can look at any image file "
             "yourself with view_image (to see the screen, first save a screenshot with run_command using "
             "whatever screenshot tool this system has, then view the file).",
-        ] if self.tools.vision else []) + [""] + PERSONA)
+        ] if self.tools.vision else []) + ([
+            "- Pictures: you CAN create images - generate_images draws them with Lain's own image models (the app "
+            "pauses you while the graphics card draws, then brings you back). Never tell the user you can't make "
+            "images, and don't install other image generators (pip diffusers, Stable Diffusion) unless the user asks "
+            "for exactly that.",
+        ] if self.tools.image_gen else []) + [""] + PERSONA)
 
     def _context_lines(self):
         """Memory, after-reboot results and library status for the system prompt."""
@@ -644,6 +669,8 @@ class Agent:
         t0 = time.time()
         think_start, think_tokens = None, 0
         in_code, at_line_start = False, True
+        self._runaway = False
+        next_check = [12000]                              # loop detector: look again every 2000 new characters
 
         def status(text):
             nonlocal status_on
@@ -730,7 +757,12 @@ class Agent:
                             else:
                                 ui.out((ui.CODE if in_code else "") + chunk + (ui.R if in_code else ""), end="")
                             at_line_start = chunk.endswith("\n")
-                    if capped:
+                        clen = sum(map(len, content))
+                        if clen >= next_check[0]:
+                            next_check[0] = clen + 2000
+                            if _looping("".join(content)):
+                                self._runaway = True
+                    if capped or self._runaway:
                         break
                     for tc in d.get("tool_calls") or []:
                         i = tc.get("index", 0)
@@ -739,10 +771,14 @@ class Agent:
                         fn = tc.get("function") or {}
                         slot["name"] += fn.get("name") or ""
                         slot["args"] += fn.get("arguments") or ""
+                        if len(slot["args"]) >= next_check[0]:
+                            next_check[0] = len(slot["args"]) + 2000
+                            if _looping(slot["args"]):
+                                self._runaway = True
                         if not content:
                             status("%s%s preparing %s%s · %d chars" % (ui.TOOL, ui.SPIN[len(slot['args']) % len(ui.SPIN)],
                                                                      slot["name"] or "action", ui.R, len(slot["args"])))
-                if capped:
+                if capped or self._runaway:
                     break
         except KeyboardInterrupt:
             interrupted = True
@@ -757,6 +793,13 @@ class Agent:
                 ui.out(ui.R)
         if capped:
             return None, None, True
+        if self._runaway:
+            ui.out("\n" + ui.WARN + "  (stopped: Lain's output was repeating the same lines over and over)" + ui.R)
+            if calls:
+                for c in calls.values():                  # keep the context small; the call is answered with a note
+                    c["args"] = "{}"
+            else:
+                content = ["".join(content)[:3000] + "\n[stopped by the app: the output was repeating]"]
         if content and not quiet and not "".join(content).endswith("\n"):
             ui.out()
         msg = {"role": "assistant", "content": "".join(content) or None}
@@ -824,21 +867,37 @@ class Agent:
         f, t = self.flow, self.tools
         if f.active():
             uid = f.observe_user(text)
+            if f.phase in ("investigate", "diagnose", "research") and _GET_ON.search(text):
+                f.skip_to("plan")              # the user wants action: stop analysing, plan it (they still approve)
+                ui.out(ui.WARN + "  ▸ skipping ahead to the plan - you still approve it before anything changes" + ui.R)
+                ui.out(f.banner())
+                return ("\n\n(Lain app: this message is %s. The user wants you to stop analysing and act. The app moved "
+                        "the task to the PLAN phase - use what you already know and what the user told you.\n%s)" % (
+                            uid, f.phase_text()))
             ui.out(f.banner())
             return "\n\n(Lain app: this message is %s - an observation from the user. %s Current phase: %s.)" % (
                 uid, "It outranks your own readings." if f.phase in ("investigate", "diagnose") else "", f.phase)
+        if len(self.messages) <= 1 and _CONTINUE.match(text):
+            ui.out(ui.DIM + "  (to bring back an earlier conversation with Lain, type /resume)" + ui.R)
+            text_note = ("\n\n(Lain app: this is a new conversation - you don't see earlier ones. If you have no notes "
+                         "on this, look at the files, then briefly tell the user what you found and that /resume "
+                         "brings back the earlier conversation.)")
+        else:
+            text_note = ""
         track = self.track_override or classify(text, self.pick.get("job"))
+        if not self.track_override and track == "troubleshoot" and _GIVEN_FIX.search(text):
+            track = "change"                  # the user already gave the cause and the fix: no diagnosis round
         self.track_override = None
         if wants_proposal(text) and self.pick.get("job") in ("SysAdmin", "Coding") and track in ("quick", "change"):
             track = "review"                  # "propose a solution" / "only investigate": nothing gets changed
         self.last_request = text
         if track == "quick":
-            return ""
+            return text_note
         ctx = t.knowledge.context_for(text) if t.knowledge else ""
         note = f.start(track, text, t.journal.request + 1 if t.journal else None, ctx)
         ui.out(f.banner())
         ui.out(ui.DIM + "  (/track quick handles it as a plain request · /why shows progress)" + ui.R)
-        return "\n\n" + note
+        return text_note + "\n\n" + note
 
     def escalate(self, what):
         """Called when a plain (quick) request tries to change something. Changes always go through a plan the
@@ -991,16 +1050,20 @@ class Agent:
             if f.critic.get("plan"):
                 ui.out("  " + ui.DIM + "(pre-mortem above)" + ui.R)
             ui.flush_input()
-            try:
-                a = input("\n  " + ui.WARN + "approve this plan?" + ui.R + " [y]es / [n]o + what to change > ").strip()
-            except (EOFError, KeyboardInterrupt):
-                a = "n"
-            if not a.lower().startswith("y"):
+            while True:
+                try:
+                    a = input("\n  " + ui.WARN + "approve this plan?" + ui.R + " [y]es / [n]o + what to change > ").strip()
+                except (EOFError, KeyboardInterrupt):
+                    a = "n"
+                if _APPROVE.match(a) or a.lower() in ("n", "no") or len(a) > 3:
+                    break
+                ui.out("  " + ui.DIM + "type y to approve, or n followed by what to change" + ui.R)
+            if not _APPROVE.match(a):
                 why = a[1:].strip(" -:,") if a.lower().startswith("n") else a
                 uid = f.observe_user("plan rejected: " + (why or "(no reason given)"))
                 f.critic.pop("plan", None)
                 return ("The user did NOT approve the plan%s (%s). Revise it with change_plan and call phase_done "
-                        "again." % (": " + why if why else "", uid))
+                        "again - and don't tell the user it was approved." % (": " + why if why else "", uid))
             f.observe_user("approved the plan")
             f.advance()
             return self._enter("The user approved the plan. ")
@@ -1019,11 +1082,20 @@ class Agent:
                 f.advance()                               # -> report
                 return self._enter("[%s] All success criteria passed:\n%s\n" % (vid, res))
             ui.flush_input()
-            try:
-                a = input("  " + ui.WARN + "the fix didn't meet the criteria." + ui.R +
-                          " [r]oll back / [d]iagnose again (keep changes) / [k]eep and report > ").strip().lower()
-            except (EOFError, KeyboardInterrupt):
-                a = "k"
+            note = ""
+            while True:
+                try:
+                    a = input("  " + ui.WARN + "the fix didn't meet the criteria." + ui.R +
+                              " [r]oll back / [d]iagnose again (keep changes) / [k]eep and report / or type a note > ").strip()
+                except (EOFError, KeyboardInterrupt):
+                    a = "k"
+                if a.lower() in ("r", "d", "k", "") or a.lower() in ("roll back", "rollback", "diagnose", "keep"):
+                    a = a.lower() or "k"
+                    break
+                note += ("\n" if note else "") + a
+                ui.out("  " + ui.DIM + "(noted for Lain - now pick r, d or k)" + ui.R)
+            if note:
+                res += "\nThe user's note on these results (%s): %s" % (f.observe_user("verify note: " + note), note)
             if a.startswith("r"):
                 undo = self._flow_rollback()
                 f.skip_to("diagnose" if "diagnose" in f.phases else "plan")
@@ -1152,7 +1224,7 @@ class Agent:
     _READ_TOOLS = ("read_file", "list_dir", "search_files", "system_info", "service_health", "security_overview",
                    "web_search", "fetch_url", "find_files", "outline", "document_info", "docs", "package_info", "hardware_info", "git",
                    "recall")
-    _CHANGERS = ("run_command", "write_file", "edit_file", "multi_edit", "run_tests", "undo")
+    _CHANGERS = ("run_command", "write_file", "edit_file", "multi_edit", "run_tests", "undo", "generate_images")
     _WAITS = re.compile(r"\b(sleep|Start-Sleep|timeout\s+/t|wait|watch|tail\s+-f|journalctl\b.*-f)\b", re.I)
 
     @staticmethod
@@ -1314,12 +1386,21 @@ class Agent:
                 name = tc["function"]["name"]
                 note = ""
                 try:
+                    if getattr(self, "_runaway", False):
+                        raise ValueError("runaway")
                     args = json.loads(tc["function"]["arguments"] or "{}")
                     if not isinstance(args, dict):
                         raise ValueError("arguments must be an object")
                 except ValueError as e:
-                    result = "Error: could not parse arguments as JSON (%s). Send valid JSON." % e
-                    ui.out("  " + ui.RED + "● %s (malformed arguments)" % name + ui.R)
+                    if str(e) == "runaway":
+                        result = ("Error: not run - the app stopped this call because its arguments kept repeating "
+                                  "the same lines (a runaway loop). Write it again much shorter: generate repeated "
+                                  "entries with a loop or a small data list in code, and keep each tool call under "
+                                  "~300 lines.")
+                        ui.out("  " + ui.RED + "● %s (stopped: repeating)" % name + ui.R)
+                    else:
+                        result = "Error: could not parse arguments as JSON (%s). Send valid JSON." % e
+                        ui.out("  " + ui.RED + "● %s (malformed arguments)" % name + ui.R)
                 else:
                     sig = self._sig(name, args)
                     head = self.tools.headline(name, args)
@@ -1353,6 +1434,9 @@ class Agent:
                         except KeyboardInterrupt:
                             result = "Stopped by the user (emergency brake)."
                             self.tools.halt = True
+                    key = getattr(self.engine, "key", "")
+                    if key and isinstance(result, str) and key in result:
+                        result = result.replace(key, "[Lain's engine key]")
                     if name == "report_findings" and not result.startswith("Error"):
                         reported = True
                     if again and note.startswith(" [Lain app: NOT run again"):
@@ -1433,9 +1517,91 @@ class Agent:
                     return
                 if ans:
                     self.messages.append({"role": "user", "content": "(Hint from the user while you work: %s)\n"
-                                          "Follow this instead of your previous plan." % ans})
+                                          "Follow this instead of your previous plan. First, without tools, say in 1-3 "
+                                          "sentences what this hint changes: what you were doing wrong or what you'll "
+                                          "check, and your next step." % ans})
                     seen.clear()
                     done.clear()
+                    try:
+                        m2, _ = self.complete(use_tools=False, think=False)
+                    except KeyboardInterrupt:
+                        m2 = None
+                    if m2 and m2.get("content"):
+                        self.messages.append(m2)
+                        self.messages.append({"role": "user", "content": "(Lain app: now act on that.)"})
+
+    # ------------------------------------------------------------------ drawing (generate_images)
+    def generate_images(self, items, tier, save):
+        """Draw pictures with the drive's image models. On a shared graphics card the chat engine is paused for the
+        drawing and restarted afterwards - the conversation lives here in the app, so nothing is lost."""
+        from .models import load_images, plan_images
+        from .imagegen import ImageEngine
+        rows = plan_images(load_images(os.path.join(APP_ROOT, "images.conf")), self.hw, os.path.join(APP_ROOT, "models"))
+        have = [r for r in rows if r["present"]]
+        if not have:
+            return ("Error: no image model is installed on the drive. Tell the user to add one from the Library menu "
+                    "(Image models) - don't install other image generators.")
+        pick = next((r for r in have if tier and tier.lower() in (r["tier"].lower(), r["name"].lower())), None) \
+            or next((r for r in have if r["img_gpu"]), None) or have[-1]
+        pause = bool(pick["img_gpu"]) and (self.pick.get("gpu_frac") or 0) > 0
+        scratch = self.tools.scratch or getattr(self.vault, "tmp", "")
+        done, failed, img = [], [], None
+        ui.out()
+        if pause:
+            ui.out("  " + ui.ART + "◆ pausing the chat model to free the graphics card for %s" % pick["name"] + ui.R)
+            self.engine.stop()
+        try:
+            img = ImageEngine(APP_ROOT, pick, scratch)
+            img.start()
+            if not img.wait_ready():
+                return "Error: the image engine didn't start - last lines are in %s." % img.log_path
+            for n, it in enumerate(items, 1):
+                w, h = (self._img_dim(it.get("width"), pick["width"]), self._img_dim(it.get("height"), pick["height"]))
+                seed = it.get("seed") if isinstance(it.get("seed"), int) else random.randint(1, 2**31 - 1)
+                ui.out("  " + ui.ART + "[%d/%d]" % (n, len(items)) + ui.R + " %s  %s" % (
+                    os.path.basename(it["path"]), ui.DIM + "%dx%d seed %d" % (w, h, seed) + ui.R))
+                try:
+                    data = img.generate(str(it["prompt"]), w, h, seed, pick["steps"], str(it.get("negative") or ""))
+                    save(it["path"], data)
+                    done.append("%s (%dx%d, seed %d)" % (it["path"], w, h, seed))
+                except KeyboardInterrupt:
+                    failed.append("%s: stopped by the user - the rest were skipped" % it["path"])
+                    self.tools.halt = True
+                    break
+                except Exception as e:
+                    failed.append("%s: %s" % (it["path"], e))
+        except KeyboardInterrupt:
+            failed.append("stopped by the user while the image model was loading")
+            self.tools.halt = True
+        finally:
+            if img:
+                img.stop()
+            if pause:
+                ui.out("  " + ui.ART + "◆ bringing the chat model back" + ui.R)
+                if self.engine.restart("%s mode - %s" % (self.pick["mode"], self.pick["name"])):
+                    self.tools.engine_pid = self.engine.proc.pid
+                    self.messages[0]["content"] = self.system_prompt()
+                else:
+                    ui.out(ui.RED + "  couldn't restart the chat engine - type /exit and start Lain again (/resume "
+                           "brings this conversation back)" + ui.R)
+        out = "Drew %d of %d picture%s with %s (%d steps)%s." % (
+            len(done), len(items), "" if len(items) == 1 else "s", pick["name"], pick["steps"],
+            "" if pick["img_gpu"] else " on the CPU (no graphics card with enough free memory)")
+        if done:
+            out += "\nSaved:\n" + "\n".join("- " + d for d in done)
+        if failed:
+            out += "\nFailed:\n" + "\n".join("- " + f for f in failed)
+        return out + ("\nYou can't judge how they look from this text: %s." % (
+            "look at a few with view_image" if self.tools.vision else
+            "ask the user to look at them (or add an ask: criterion) before building on them"))
+
+    @staticmethod
+    def _img_dim(v, default):
+        try:
+            v = int(v or default)
+        except (TypeError, ValueError):
+            v = default
+        return max(256, min(1536, (v + 63) // 64 * 64))
 
     # ------------------------------------------------------------------ images
     def image_cmd(self, arg):

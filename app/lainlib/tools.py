@@ -261,6 +261,9 @@ def _file_risk(path, content):
     return risk_of(path + ("\n" + content if sysconf else ""))
 
 
+_HEREDOC_FILE = re.compile(r"\b(cat|tee)\b[^\n|;&]*(>\s*[^\s<>&|;]+[^\n|;&]*<<|<<-?\s*['\"]?\w+['\"]?[^\n]*?(>\s*[^\s&]|\btee\s+\S))")
+
+
 def _schema(name, desc, props, required=()):
     return {"type": "function", "function": {"name": name, "description": desc, "parameters": {
         "type": "object", "properties": props, "required": list(required)}}}
@@ -296,6 +299,7 @@ class Tools:
         self.flow_tool = None      # agent callback for phase_done / hypothesis / change_plan / research
         self.knowledge = None      # knowledge.Knowledge: playbooks, topic facts, approved lessons (vault)
         self.escalate = None       # agent callback: a plain request tried to change something -> start a change task
+        self.image_gen = None      # agent callback: draw pictures with Lain's own image models (pauses the chat model)
 
     # ------------------------------------------------------------------ schemas
     def schemas(self):
@@ -318,6 +322,25 @@ class Tools:
                      "limit": {"type": "integer", "description": "max lines (default 400)"}}, ["path"]),
             _schema("write_file", "Create or overwrite a file with the given content (parent folders are created).",
                     {"path": {"type": "string"}, "content": {"type": "string"}}, ["path", "content"]),
+        ] + ([
+            _schema("generate_images",
+                    "Draw pictures with Lain's own image models (on the drive). The app pauses your chat model while "
+                    "it draws, so the graphics card is free, then brings you back - this conversation continues. Put "
+                    "ALL the pictures you need in one call (each pause costs a minute). Use this instead of installing "
+                    "other image generators. The models draw best at 768-1024 px: for small things (game sprites, "
+                    "icons, pixel art, textures) draw big, describe ONE subject, centred, the exact view (front view "
+                    "for sprites), on a plain flat solid background - then shrink, cut out the background and reduce "
+                    "colours with a Pillow script. Describe the content yourself; don't name other games or artists.",
+                    {"images": {"type": "array", "items": {"type": "object", "properties": {
+                        "path": {"type": "string", "description": "output .png file"},
+                        "prompt": {"type": "string", "description": "what to draw, in plain words: subject, view, style, background"},
+                        "width": {"type": "integer"}, "height": {"type": "integer"},
+                        "seed": {"type": "integer", "description": "same seed + prompt = same picture"},
+                        "negative": {"type": "string"}}, "required": ["path", "prompt"]}},
+                     "model": {"type": "string", "description": "image model tier from images.conf (Best, Mid, Laptop); "
+                                                                "default: the best one that fits the graphics card"}},
+                    ["images"]),
+        ] if self.image_gen else []) + [
             _schema("edit_file", "Replace an exact piece of text in a file. old_text must match exactly (including "
                     "indentation) and be unique unless replace_all is true. Read the file first.",
                     {"path": {"type": "string"}, "old_text": {"type": "string"}, "new_text": {"type": "string"},
@@ -425,8 +448,11 @@ class Tools:
                      "command": {"type": "string", "description": "for what=command: a quick read-only command"},
                      "pattern": {"type": "string", "description": "regex with one group for the number (default: first number)"},
                      "seconds": {"type": "number"}, "interval": {"type": "number"}}, ["what"]),
-            _schema("job_status", "Background jobs: without id, list them; with id, its state and last output lines.",
-                    {"id": {"type": "integer"}, "lines": {"type": "integer"}}),
+            _schema("job_status", "Background jobs: without id, list them; with id, its state and last output lines. "
+                    "To wait for a job, pass wait=SECONDS: it returns as soon as the job finishes (or when the time "
+                    "is up) - never use sleep commands to wait.",
+                    {"id": {"type": "integer"}, "lines": {"type": "integer"},
+                     "wait": {"type": "integer", "description": "wait up to this many seconds (max 900) for the job to finish"}}),
             _schema("job_stop", "Stop a background job.", {"id": {"type": "integer"}}, ["id"]),
             _schema("remember", "Save a lasting fact to your memory (encrypted in the vault, shown to you in future "
                     "sessions): how this computer is set up (paths, services, what the user built and why), the user's "
@@ -490,7 +516,10 @@ class Tools:
                         {"id": {"type": "string", "description": "H1, H2... (omit to add a new one)"},
                          "statement": {"type": "string"}, "predicts": {"type": "string", "description": "what we'd observe if true"},
                          "test": {"type": "string", "description": "a read-only test that tells it apart from the others"},
-                         "status": {"type": "string", "enum": ["open", "supported", "refuted"]},
+                         "status": {"type": "string", "enum": ["open", "supported", "refuted", "untested"],
+                                    "description": "supported: it causes (part of) the problem - several can be "
+                                                   "supported when several things contribute; untested: can't be "
+                                                   "tested read-only or doesn't matter now (say why in predicts/test)"},
                          "evidence": {"type": "array", "items": {"type": "string"}},
                          "confidence": {"type": "number"}}, ["statement"]),
                 _schema("change_plan", "The fix as a reviewable plan: steps (action, expect, check, rollback) and "
@@ -500,7 +529,9 @@ class Tools:
                             "rollback": {"type": "string"}}, "required": ["action", "check", "rollback"]}},
                          "criteria": {"type": "array", "items": {"type": "object", "properties": {
                              "what": {"type": "string"}, "command": {"type": "string"},
-                             "expect": {"type": "string", "description": "exit0 | contains:TEXT | not:TEXT | regex:RE | <N | >=N (first number in the output)"}},
+                             "expect": {"type": "string", "description": "exit0 | contains:TEXT | not:TEXT | regex:RE | <N | >=N (first number in "
+                                       "the output) | ask:QUESTION (the app shows the command's output and asks the user - for "
+                                       "what only a person can judge: how pictures look, sound, feel of a UI)"}},
                              "required": ["what", "command"]}},
                          "scope": {"type": "string", "description": "exactly what will be touched"},
                          "safe_test": {"type": "string", "description": "how to test it safely first (dry run, copy, one device)"}},
@@ -684,6 +715,10 @@ class Tools:
             return args.get("command", "")
         if name in ("read_file", "write_file", "edit_file", "list_dir"):
             return args.get("path", ".")
+        if name == "generate_images":
+            ims = args.get("images") if isinstance(args.get("images"), list) else []
+            return "%d picture%s%s" % (len(ims), "" if len(ims) == 1 else "s",
+                                      " -> " + os.path.dirname(str(ims[0].get("path", ""))) if ims and isinstance(ims[0], dict) else "")
         if name == "search_files":
             return "%r in %s" % (args.get("pattern", ""), args.get("path", "."))
         if name == "web_search":
@@ -745,6 +780,12 @@ class Tools:
         if not re.sub(r"(?m)^\s*(#.*|echo\b.*|true|:)?\s*$", "", command).strip():
             return ("Not run: that command does nothing (only comments/echo). Don't use run_command to think out loud - "
                     "decide, then run a real command, call a tool, or answer.")
+        if not IS_WIN and re.fullmatch(r"\s*sleep\s+[\d.]+[smh]?\s*(([;&]+|&&)\s*echo\b[^;&|]*)?\s*", command):
+            return ("Not run: don't sleep to pass time. To wait for a background job use job_status with id and "
+                    "wait=SECONDS - it returns as soon as the job is done.")
+        if _HEREDOC_FILE.search(command):
+            return ("Not run: write files with write_file (or edit_file), not with a heredoc in the shell - those show "
+                    "the user a diff, keep a backup for undo and check the syntax.")
         if self.escalate and not (self.flow and self.flow.active()) and CHANGES.search(command):
             stop = self.escalate("run: " + command.strip().splitlines()[-1][:120])
             if stop:
@@ -966,6 +1007,49 @@ class Tools:
             self.journal.add(entry)
         ui.out("    " + ui.OK + "└ wrote " + p + ui.R)
         return "Wrote %d bytes to %s" % (len(content.encode()), p) + self._check(p, content)
+
+    def t_generate_images(self, images, model=""):
+        if not self.image_gen:
+            return "Error: image generation isn't available in this mode."
+        if not isinstance(images, list) or not images:
+            return "Error: images must be a non-empty list of {path, prompt}."
+        if len(images) > 60:
+            return "Error: at most 60 pictures per call - split the rest into a second call."
+        items = []
+        for n, it in enumerate(images, 1):
+            if not isinstance(it, dict) or not str(it.get("prompt", "")).strip() or not it.get("path"):
+                return "Error: picture %d needs a path and a prompt." % n
+            p = self.path(str(it["path"]))
+            if not p.lower().endswith(".png"):
+                p += ".png"
+            locked = self._self_locked(p) or self._escalated(p)
+            if locked:
+                return locked
+            items.append(dict(it, path=p))
+        dupes = sorted({i["path"] for i in items if sum(1 for j in items if j["path"] == i["path"]) > 1})
+        if dupes:
+            return "Error: several pictures would be saved to the same file: %s" % ", ".join(dupes[:5])
+        ui.out("    " + ui.DIM + "%d picture%s with Lain's image model - the chat pauses while it draws:" % (
+            len(items), "" if len(items) == 1 else "s") + ui.R)
+        for it in items[:8]:
+            ui.out("    " + ui.OK + "+ " + ui.R + it["path"] + ui.DIM + "  " + str(it["prompt"])[:max(20, ui.cols() - len(it["path"]) - 12)] + ui.R)
+        if len(items) > 8:
+            ui.out("    " + ui.DIM + "  ... and %d more" % (len(items) - 8) + ui.R)
+        over = [i["path"] for i in items if os.path.exists(i["path"])]
+        if over:
+            ui.out("    " + ui.WARN + "replaces %d existing file%s (backed up for /undo)" % (len(over), "" if len(over) == 1 else "s") + ui.R)
+        ok, why = self._approve("draw")
+        if not ok:
+            return "The user declined drawing these pictures." + (" They said: " + why if why else "")
+
+        def save(path, data):
+            entry = self.journal.file_entry(path, "write") if self.journal else None
+            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+            with open(path, "wb") as f:
+                f.write(data)
+            if entry:
+                self.journal.add(entry)
+        return self.image_gen(items, str(model or ""), save)
 
     def t_edit_file(self, path, old_text, new_text, replace_all=False):
         p = self.path(path)
@@ -1594,9 +1678,24 @@ $u = Get-HotFix | Sort-Object InstalledOn -Descending | Select-Object -First 1
         ui.out("    " + ui.DIM + "└ " + r.split("\n")[0][:ui.cols() - 8] + ui.R)
         return r
 
-    def t_job_status(self, id=None, lines=30):
+    def t_job_status(self, id=None, lines=30, wait=0):
         if not self.jobs:
             return "No background jobs in this session."
+        try:
+            wait = max(0, min(int(wait or 0), 900))
+        except (TypeError, ValueError):
+            wait = 0
+        if wait and id is not None and self.jobs.jobs.get(int(id)):
+            p, t0 = self.jobs.jobs[int(id)]["proc"], time.time()
+            try:
+                while p.poll() is None and time.time() - t0 < wait:
+                    ui.clear_line()
+                    ui.out("    %s%s%s waiting for job %s  %s" % (ui.ART, ui.SPIN[int(time.time() * 8) % len(ui.SPIN)], ui.R,
+                                                                id, ui.DIM + ui.fmt_time(time.time() - t0) + " (Ctrl+C stops waiting)" + ui.R), end="")
+                    time.sleep(0.5)
+            except KeyboardInterrupt:
+                pass
+            ui.clear_line()
         r = self.jobs.status(id, lines)
         ui.out("    " + ui.DIM + "└ " + r.split("\n")[0][:ui.cols() - 8] + ui.R)
         return r

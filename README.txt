@@ -93,6 +93,9 @@ Image studio (menu i)
   (no prompt is embedded in the file). /size 1344x768 or /size wide|tall|square, /n 4,
   /seed 42 (recreate/tweak), /again, /open (show last), /folder, /auto (open each one).
   Ctrl+C cancels the picture being drawn. The image studio never goes online.
+  In SysAdmin and Coding modes Lain can draw pictures for a task herself (generate_images): you
+  approve the list, the chat model pauses while the image model uses the graphics card, then she
+  carries on in the same conversation. The pictures are saved where the task needs them (/undo works).
 
 Privacy & security
   - Nothing leaves the machine unless you connect to the Wired (web search/fetch only;

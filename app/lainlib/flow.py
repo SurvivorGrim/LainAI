@@ -28,7 +28,7 @@ READ_TOOLS = {"read_file", "list_dir", "search_files", "find_files", "outline", 
               "service_health",              "security_overview", "hardware_info", "net_diag", "package_info", "docs", "git", "measure",
               "job_status", "recall", "notes", "web_search", "fetch_url", "view_image", "screenshot", "zoom",
               "run_command", "remember", "forget", "learn"}
-WRITE_TOOLS = {"write_file", "edit_file", "multi_edit", "run_tests", "job_stop"}
+WRITE_TOOLS = {"write_file", "edit_file", "multi_edit", "run_tests", "job_stop", "generate_images"}
 ALWAYS = {"undo", "learn", "propose_lesson"}     # restoring a known-good state is never "touching" (and asks first)
 
 PHASES = {
@@ -49,8 +49,9 @@ PHASES = {
                 "refuted with evidence IDs. Check every measurement before trusting it: could it be a cached "
                 "snapshot, too slow, read at different moments, the wrong device or time window? What the user "
                 "saw (U-observations) outranks your readings - if they conflict, suspect your measurement.",
-        "exit": "phase_done once exactly one hypothesis is supported by a discriminating test and the others are "
-                "refuted or explained.",
+        "exit": "phase_done once the cause is supported by evidence (several hypotheses may be supported when several "
+                "things contribute) and every other one is refuted or marked untested. If the user already told you "
+                "the cause, cite their message (U...) as evidence - don't re-prove what they showed you.",
     },
     "research": {
         "title": "research", "readonly": True, "budget": 10, "think": 1500,
@@ -68,7 +69,10 @@ PHASES = {
         "goal": "Design the fix for the supported cause - the smallest change that fixes the cause, not the symptom. "
                 "Write it with change_plan: each step's action, expected effect, a read-only check and a rollback; "
                 "success criteria (read-only commands with expected results) decided NOW, before anything changes; "
-                "and how you'll test it safely first (dry run, validate a copy, one device first).",
+                "and how you'll test it safely first (dry run, validate a copy, one device first). Criteria must "
+                "prove the result is GOOD, not just that it exists: when only a person can judge it (how pictures "
+                "look, sound, a UI), add a criterion with expect 'ask:QUESTION' and a command that lists or opens "
+                "the result. Use full paths in criteria - '~' isn't expanded inside quotes.",
         "exit": "phase_done - the user then reviews and approves the plan.",
     },
     "execute": {
@@ -145,6 +149,9 @@ def classify(text, job):
     return "quick"
 
 
+_QUOTED_TILDE = re.compile(r"""['"]~/""")
+
+
 def _first_line(result, n=170):
     lines = [l.strip() for l in (result or "").splitlines() if l.strip()]
     if lines and lines[0].startswith("exit code"):
@@ -199,6 +206,13 @@ class Flow:
             return True
         return name in self.info()["tools"]
 
+    def budget(self):
+        """Step budget of the current phase; executing a long plan gets room for every step plus its check."""
+        b = self.info()["budget"]
+        if self.phase == "execute" and self.plan:
+            b = max(b, 3 * len(self.plan.get("steps", [])) + 10)
+        return b
+
     def think_cap(self):
         return self.info()["think"] if self.active() else None
 
@@ -212,7 +226,7 @@ class Flow:
         return "  %s%s%s  %s" % (ui.ART, TRACK_LABEL[self.track], ui.R, (ui.DIM + " → " + ui.R).join(parts))
 
     def status(self):
-        return "[%s · phase %s · step %d/%d%s]" % (TRACK_LABEL[self.track], self.phase, self.steps, self.info()["budget"],
+        return "[%s · phase %s · step %d/%d%s]" % (TRACK_LABEL[self.track], self.phase, self.steps, self.budget(),
                                                   " · read-only" if self.readonly() else "")
 
     # ------------------------------------------------------------------ starting / continuing
@@ -243,7 +257,8 @@ class Flow:
         eid = "E%d" % (sum(1 for e in self.evidence if e["src"] == "tool") + 1)
         self.evidence.append({"id": eid, "src": "tool", "what": "%s %s" % (name, head[:120]),
                               "summary": _first_line(result)})
-        self.steps += 1
+        if name != "job_status":       # waiting for a background job isn't work done in the phase
+            self.steps += 1
         return eid
 
     def ledger(self, last=50):
@@ -253,7 +268,7 @@ class Flow:
         return "\n".join("%s: %s" % (e["id"], e["summary"]) for e in self.evidence if e["src"] == "user")
 
     def budget_note(self):
-        b = self.info()["budget"]
+        b = self.budget()
         if self.steps >= b and not self.budget_warned:
             self.budget_warned = True
             return (" [Lain app: the step budget for %s (%d) is used up. Wrap up: call phase_done with what you have, "
@@ -261,11 +276,11 @@ class Flow:
         return ""
 
     def over_budget(self):
-        return self.steps >= max(self.info()["budget"] + 6, self.budget_grace)
+        return self.steps >= max(self.budget() + 6, self.budget_grace)
 
     def extend_budget(self):
         """The user said continue at the over-budget checkpoint: allow another full budget before asking again."""
-        self.budget_grace = self.steps + self.info()["budget"]
+        self.budget_grace = self.steps + self.budget()
 
     # ------------------------------------------------------------------ tools the model calls
     def t_hypothesis(self, statement, predicts="", test="", status="open", evidence=None, id=None, confidence=None):
@@ -276,7 +291,7 @@ class Flow:
         for k, v in (("predicts", predicts), ("test", test)):
             if v:
                 h[k] = str(v)[:300]
-        if status in ("open", "supported", "refuted"):
+        if status in ("open", "supported", "refuted", "untested"):
             h["status"] = status
         if evidence:
             ev = evidence if isinstance(evidence, list) else re.findall(r"[EU]\d+", str(evidence))
@@ -323,6 +338,12 @@ class Flow:
             if CHANGES.search(c["command"]) or risk_of(c["command"], writes=False):
                 problems.append("criterion %d changes things - criteria must be read-only checks" % n)
             c.setdefault("expect", "exit0")
+        for n, s in enumerate(steps, 1):
+            if _QUOTED_TILDE.search(str(s.get("check", ""))):
+                problems.append("step %d's check has '~/' inside quotes, which isn't expanded - use the full path" % n)
+        for n, c in enumerate(criteria, 1):
+            if _QUOTED_TILDE.search(c["command"]):
+                problems.append("criterion %d has '~/' inside quotes, which isn't expanded - use the full path" % n)
         if problems:
             return "Error: the plan isn't complete: %s. Fix these and send the whole plan again." % "; ".join(problems)
         self.plan = {"steps": steps, "scope": str(scope)[:300], "safe_test": str(safe_test)[:300]}
@@ -362,12 +383,16 @@ class Flow:
             if len(hs) < 2:
                 return ("record at least 2 competing hypotheses (what else could explain the same symptoms?) - "
                         "models tend to lock onto the first explanation.")
-            if len(sup) != 1:
-                return "exactly one hypothesis must be marked supported (now %d)." % len(sup)
-            if not [e for e in sup[0].get("evidence", []) if e.startswith("E")]:
-                return "the supported hypothesis needs evidence IDs from a test you ran (E...)."
+            if not sup:
+                return ("mark the hypothesis (or hypotheses, if several things contribute) that the evidence "
+                        "supports as supported.")
+            unbacked = [h["id"] for h in sup if not h.get("evidence")]
+            if unbacked:
+                return ("%s needs evidence IDs: from a test you ran (E...) or what the user told you (U...)."
+                        % ", ".join(unbacked))
             if [h for h in hs if h.get("status") == "open"]:
-                return "mark the other hypotheses refuted (with evidence) - or explain why they can't be tested."
+                return ("every hypothesis needs a status: supported, refuted (with evidence) or untested (if it can't "
+                        "be tested read-only or doesn't matter now) - none may stay open.")
         if p == "plan" and not self.plan:
             return "write the plan with change_plan first."
         return ""
@@ -396,11 +421,28 @@ class Flow:
                 out, code = (r.stdout + r.stderr).strip(), r.returncode
             except (OSError, subprocess.SubprocessError) as e:
                 out, code = str(e), None
-            ok = expect_ok(c.get("expect", "exit0"), code, out)
+            exp = str(c.get("expect", "exit0")).strip()
+            if exp.lower().startswith("ask:"):
+                ok = self._ask_user(exp[4:].strip(), c, code, out)
+            else:
+                ok = expect_ok(exp, code, out)
             all_ok &= ok
             lines.append("%s %s - expect %s - got exit %s: %s" % ("PASS" if ok else "FAIL", c.get("what", c["command"]),
                                                                 c.get("expect", "exit0"), code, out.replace("\n", " ")[:200]))
         return all_ok, "\n".join(lines)
+
+    @staticmethod
+    def _ask_user(question, c, code, out):
+        """A criterion only a person can judge: show the command's output and ask."""
+        ui.out("    " + ui.ART + "? " + (c.get("what") or question) + ui.R)
+        for l in out.splitlines()[:12]:
+            ui.out("      " + ui.DIM + l[:ui.cols() - 10] + ui.R)
+        ui.flush_input()
+        try:
+            a = input("    " + ui.WARN + (question or "does this look right?") + ui.R + " [y]es / [n]o > ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            a = "n"
+        return a.startswith("y")
 
     def finish_gate_text(self, journal_summary=""):
         lines = ["(Lain app - REPORT. First re-read the user's original request, word for word:",
@@ -434,7 +476,8 @@ def expect_ok(expect, code, out):
     if e.startswith("exit:"):
         return str(code) == e[5:].strip()
     if e.startswith("contains:"):
-        return e[9:].strip().lower() in out.lower()
+        want = e[9:].strip().lower()
+        return want in out.lower() or bool(_norm(want)) and _norm(want) in _norm(out)
     if e.startswith("not:"):
         return e[4:].strip().lower() not in out.lower()
     if e.startswith("regex:"):
@@ -446,4 +489,9 @@ def expect_ok(expect, code, out):
             return False
         a, b = float(n.group(0)), float(m.group(2))
         return {"<": a < b, "<=": a <= b, ">": a > b, ">=": a >= b, "==": a == b}[m.group(1)]
-    return e.lower() in out.lower()
+    return e.lower() in out.lower() or bool(_norm(e)) and _norm(e) in _norm(out)
+
+
+def _norm(t):
+    """Compare text ignoring case, spaces and punctuation: 'nonblank' matches '23/23 non-blank'."""
+    return re.sub(r"[\W_]+", "", t.lower())
