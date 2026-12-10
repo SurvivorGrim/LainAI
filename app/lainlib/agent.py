@@ -1419,6 +1419,8 @@ class Agent:
             if why:
                 ans = self._checkpoint(why)
                 fails, steps, repeats = 0, 0, 0
+                if ans is not False and self.flow.active() and self.flow.over_budget():
+                    self.flow.extend_budget()   # otherwise this phase would ask again after every step
                 if ans is False:
                     self.messages.append({"role": "user", "content": "(Stop here. Briefly summarize what you did, "
                                           "what worked, what didn't, and what's left. Don't use any tools.)"})

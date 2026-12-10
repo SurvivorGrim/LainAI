@@ -5,6 +5,14 @@ The version lives in the `VERSION` file. When `VERSION` on the `main` branch is 
 Lain offers the update at start-up (and in menu `u`), showing the short summary at the top of that
 version's section below.
 
+## 2.0.4 (2026-12-10)
+
+Fix: saying "continue" when Lain runs over a phase's step budget no longer makes her ask again after every step.
+
+- **Over-budget check-ins work properly.** After you choose continue (or type a hint) at the "over the step
+  budget" prompt, Lain gets another full budget for that phase before asking again. Before, the prompt
+  came back after every single step until the phase ended.
+
 ## 2.0.3 (2026-11-30)
 
 Better at writing documents for people, and at keeping a document's look. Model settings now follow the makers' recommendations.

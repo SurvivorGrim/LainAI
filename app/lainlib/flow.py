@@ -175,6 +175,7 @@ class Flow:
         self.started = 0
         self.verify_results = ""
         self.budget_warned = False
+        self.budget_grace = 0       # step count the user OK'd at a budget checkpoint (0 = none yet)
         self.playbook_saved = False
 
     # ------------------------------------------------------------------ state
@@ -260,7 +261,11 @@ class Flow:
         return ""
 
     def over_budget(self):
-        return self.steps >= self.info()["budget"] + 6
+        return self.steps >= max(self.info()["budget"] + 6, self.budget_grace)
+
+    def extend_budget(self):
+        """The user said continue at the over-budget checkpoint: allow another full budget before asking again."""
+        self.budget_grace = self.steps + self.info()["budget"]
 
     # ------------------------------------------------------------------ tools the model calls
     def t_hypothesis(self, statement, predicts="", test="", status="open", evidence=None, id=None, confidence=None):
@@ -371,6 +376,7 @@ class Flow:
         self.i += 1
         self.steps = 0
         self.budget_warned = False
+        self.budget_grace = 0
         return self.phase
 
     def skip_to(self, phase):
@@ -378,6 +384,7 @@ class Flow:
             self.i = self.phases.index(phase)
             self.steps = 0
             self.budget_warned = False
+            self.budget_grace = 0
 
     def criteria_results(self, timeout=60):
         """Run the success criteria (read-only) and return (all_ok, text)."""
