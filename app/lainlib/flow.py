@@ -24,8 +24,8 @@ from . import ui
 
 IS_WIN = __import__("os").name == "nt"
 
-READ_TOOLS = {"read_file", "list_dir", "search_files", "find_files", "outline", "system_info", "service_health",
-              "security_overview", "hardware_info", "net_diag", "package_info", "docs", "git", "measure",
+READ_TOOLS = {"read_file", "list_dir", "search_files", "find_files", "outline", "document_info", "system_info",
+              "service_health",              "security_overview", "hardware_info", "net_diag", "package_info", "docs", "git", "measure",
               "job_status", "recall", "notes", "web_search", "fetch_url", "view_image", "screenshot", "zoom",
               "run_command", "remember", "forget", "learn"}
 WRITE_TOOLS = {"write_file", "edit_file", "multi_edit", "run_tests", "job_stop"}

@@ -14,7 +14,7 @@ import textwrap
 import threading
 import time
 
-from . import ui, web, checks, systools, devtools
+from . import ui, web, checks, systools, devtools, documents
 
 IS_WIN = os.name == "nt"
 MAX_RESULT = 16000
@@ -200,6 +200,9 @@ _RISKY_ACTIONS = [
      "restricting compilers breaks pip/npm builds, DKMS (the NVIDIA driver rebuild after kernel updates) and your own dev work."),
     (r"\bchage\s+(?!-l\b)\S|\b(passwd\s+-[lde]|usermod\s+(-L|--lock|-e|-s\s*/\S*nologin)|deluser|userdel)\b",
      "password expiry or account lock - on a personal computer this mostly risks locking YOU out."),
+    (r"\bpip3?\b[^|;&]*\binstall\b[^|;&]*--break-system-packages|--break-system-packages[^|;&]*\binstall\b",
+     "installs Python packages around the system package manager - can break system tools that use Python. "
+     "Prefer what's already installed, a venv (python3 -m venv), or the distro package; ask the user first."),
     (r"\b(curl|wget)\b[^|;]*\|\s*(sudo\s+)?(ba|z|da)?sh\b",
      "downloads a script from the internet and runs it unseen. Prefer the distro package (apt/dnf), or download, read, then run."),
     (r"(\bcurl\b[^|;]*(\s-[a-zA-Z]*[oO]\b|--output|>)|\bwget\b|Invoke-WebRequest|\biwr\b)[^|;]*"
@@ -378,6 +381,12 @@ class Tools:
                     {"pattern": {"type": "string"}, "path": {"type": "string", "description": "folder to search (default: working directory)"},
                      "kind": {"type": "string", "enum": ["file", "dir", "any"]}, "max_depth": {"type": "integer"},
                      "newer_than_days": {"type": "number", "description": "only things changed in the last N days"}}, ["pattern"]),
+            _schema("document_info", "Measure a PDF or DOCX: page size, page count, fonts with sizes and colours, bold "
+                    "share, margins, text preview. Give compare=ORIGINAL to list the differences - use it before you "
+                    "say a document has the same format as another. In Vision mode, preview=true also shows you the "
+                    "rendered pages.",
+                    {"path": {"type": "string"}, "compare": {"type": "string", "description": "optional: a second document to compare with"},
+                     "preview": {"type": "boolean"}}, ["path"]),
             _schema("outline", "The structure of a source/config file with line numbers (classes, functions, headings, "
                     "sections) - then read only the lines you need with read_file offset/limit.",
                     {"path": {"type": "string"}}, ["path"]),
@@ -687,6 +696,8 @@ class Tools:
             return "%s in %s" % (args.get("pattern", ""), args.get("path", "."))
         if name in ("outline", "multi_edit", "zoom"):
             return args.get("path", "")
+        if name == "document_info":
+            return args.get("path", "") + ("  vs " + args["compare"] if args.get("compare") else "")
         if name == "docs":
             return (args.get("open") or args.get("query", "")) + ("  (find: %s)" % args["find"] if args.get("find") else "")
         if name in ("package_info",):
@@ -1472,6 +1483,20 @@ $u = Get-HotFix | Sort-Object InstalledOn -Descending | Select-Object -First 1
     def t_outline(self, path):
         r = devtools.outline(self.path(path))
         ui.out("    " + ui.DIM + "└ %d entries" % max(0, r.count("\n")) + ui.R)
+        return r
+
+    def t_document_info(self, path, compare="", preview=False):
+        with ui.Spinner("measuring the document"):
+            r = documents.describe(self.path(path), self.path(compare) if compare else "")
+        ui.out("    " + ui.DIM + "└ %s" % ("compared" if compare else "measured") + ui.R)
+        if preview and self.vision and self.scratch and not r.startswith("Error"):
+            shots = []
+            for doc in [path] + ([compare] if compare else []):
+                shots += documents.render(self.path(doc), os.path.join(self.scratch, "doc-preview"), pages=1)
+            for p in shots[:2]:
+                r += "\n\n" + self.t_view_image(p)
+        elif preview:
+            r += "\n\n(no page preview: this model has no vision add-on - rely on the measurements above)"
         return r
 
     def t_git(self, action="status", target="", path=None):

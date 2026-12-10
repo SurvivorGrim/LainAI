@@ -5,6 +5,28 @@ The version lives in the `VERSION` file. When `VERSION` on the `main` branch is 
 Lain offers the update at start-up (and in menu `u`), showing the short summary at the top of that
 version's section below.
 
+## 2.0.3 (2026-11-30)
+
+Better at writing documents for people, and at keeping a document's look. Model settings now follow the makers' recommendations.
+
+- **Model settings match the official model cards.** Research and Vision modes add Qwen's recommended
+  presence penalty (1.5) against repetition loops. Vision now uses the thinking-mode settings Qwen gives for
+  images (it already thinks). Qwen3.8-27B uses its own card's settings (temperature 1.0).
+- **No invented qualifications.** When writing a resume, cover letter, bio or similar, Lain uses only facts
+  from the person's own material. Skills or tools a job posting asks for but the person doesn't have go in a
+  separate list for you to confirm, instead of into the document.
+- **New tool: document_info.** Measures a PDF or DOCX (page size, page count, fonts, sizes, colours, bold,
+  margins) and lists the differences against another file, so "same format as the original" is checked,
+  not guessed. In Vision modes it can also show Lain the rendered pages.
+- **Finishing check for documents, in every mode.** After producing a document about a person, Lain
+  re-reads it against the source for unsupported claims, compares the format with the original, and checks
+  the file's location and name.
+- **Pasted material survives long sessions.** Long things you paste (a job posting, a document, a log) are
+  kept word for word when older conversation is summarised to save space, instead of being reduced to a
+  one-line mention. If they don't fit, they move to the session notes.
+- **pip installs with --break-system-packages always ask first**, with a note about safer options.
+- Your existing files aren't overwritten or deleted to make room for new output.
+
 ## 2.0.2 (2026-11-28)
 
 Closes the gaps that let a "figure out why and propose a solution" request turn into unasked changes.
