@@ -113,8 +113,8 @@ Privacy & security
     models, engine and age (checksum-verified). Version: LainAI/VERSION. It also offers two optional
     extras: code tools (ast-grep, ruff, shellcheck: code search by shape, bug checks after edits) and
     search helpers (two small CPU models: Lain finds her playbooks and notes by meaning).
-  - MTP: models with their own multi-token prediction heads draft ahead for faster replies. To
-    switch it off, create an empty file LainAI/data/no-mtp.
+  - MTP (experimental, off by default): models with their own multi-token prediction heads can
+    draft ahead for faster replies. To switch it on, create an empty file LainAI/data/mtp.
 
 Layout
   app/        Lain itself (Python)          runtime/   portable Python (linux, win)

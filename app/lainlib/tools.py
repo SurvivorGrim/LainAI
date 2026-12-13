@@ -348,6 +348,33 @@ def _schema(name, desc, props, required=()):
         "type": "object", "properties": props, "required": list(required)}}}
 
 
+
+_PATHLIKE = re.compile(r"(?:~|\$HOME|(?<![\w.:/-])/)[^\s'\"`;|&<>()]*")
+
+
+def missing_path(root):
+    """A path that doesn't exist is an error, not an empty result - and the nearest existing folder plus similar
+    names show where a typo went wrong."""
+    parent = root
+    while not os.path.isdir(parent):
+        up = os.path.dirname(parent)
+        if up == parent:
+            break
+        parent = up
+    want = os.path.relpath(root, parent).split(os.sep)[0]
+    try:
+        names = os.listdir(parent)
+    except OSError:
+        names = []
+    close = difflib.get_close_matches(want, names, n=3, cutoff=0.6)
+    t = ("Error: %s doesn't exist - it is NOT an empty folder, nothing is there. The nearest existing folder is %s."
+         % (root, parent))
+    if close:
+        t += (" Similar names in it: %s (only use one if it is what the user named - a different project folder is "
+              "not a substitute)." % ", ".join(close))
+    return t
+
+
 class Tools:
     def __init__(self, cwd, files_dir, online, hw):
         self.cwd = cwd
@@ -378,6 +405,8 @@ class Tools:
         self.flow_tool = None      # agent callback for phase_done / hypothesis / change_plan / research
         self.knowledge = None      # knowledge.Knowledge: playbooks, topic facts, approved lessons (vault)
         self.escalate = None       # agent callback: a plain request tried to change something -> start a change task
+        self.task_paths = []       # absolute paths the user named in the current request (the task's folder)
+        self.near_miss_warned = set()
         self.image_gen = None      # agent callback: draw pictures with Lain's own image models (pauses the chat model)
         self.deep_reader = None    # agent callback: read a text bigger than the context in fresh-context parts
 
@@ -770,13 +799,53 @@ class Tools:
         fn = getattr(self, "t_" + name, None)
         if not fn or (name in ("web_search", "fetch_url") and not self.online):
             return "Error: unknown tool %r" % name
+        miss = self.near_misses(args) if isinstance(args, dict) else []
+        if miss:
+            used, want = miss[0]
+            changes = name in ("write_file", "edit_file", "multi_edit") or (
+                name == "run_command" and bool(CHANGES.search(str(args.get("command", "")))))
+            if changes and (used, want) not in self.near_miss_warned:
+                self.near_miss_warned.add((used, want))
+                ui.out("    " + ui.WARN + "└ wrong folder? %s vs the task's %s - not done" % (used, want) + ui.R)
+                return ("Not done: this uses %s, but the folder the user named for this task is %s. The names are "
+                        "close, so this is probably a misspelling. Use the user's path exactly. (If you really mean "
+                        "%s, run the same call again.)" % (used, want, used))
         try:
             res = fn(**args)
+            if miss and isinstance(res, str):
+                res = ("[note: you used %s - the user's task folder is %s. Check the spelling.]\n" % miss[0]) + res
             return clip(res) if isinstance(res, str) else res
         except TypeError as e:
             return "Error: bad arguments for %s: %s" % (name, e)
         except Exception as e:
             return "Error: %s: %s" % (type(e).__name__, e)
+
+    def near_misses(self, args):
+        """[(path used, task path)] for paths in a call that look like a misspelling of the folder the user named
+        (/home/u/my-gmae for /home/u/my-game, a similarly named sibling folder for the one asked about)."""
+        if not self.task_paths:
+            return []
+        found = []
+        for key, v in args.items():
+            if not isinstance(v, str):
+                continue
+            cands = _PATHLIKE.findall(v)[:40]
+            if key in ("path", "cwd", "compare") and v and not os.path.isabs(os.path.expanduser(v)):
+                cands.append(v)
+            for raw in cands:
+                p = self.path(raw.rstrip(".,:;!?)]}"))
+                pp = p.split(os.sep)
+                for t in self.task_paths:
+                    tp = t.split(os.sep)
+                    if len(pp) < len(tp) or pp[:len(tp) - 1] != tp[:-1]:
+                        continue
+                    used = os.sep.join(pp[:len(tp)])
+                    a, b = tp[-1].lower(), pp[len(tp) - 1].lower()
+                    if not b or a == b or used in self.task_paths:
+                        continue
+                    if difflib.SequenceMatcher(None, a, b).ratio() >= 0.6 and (used, t) not in found:
+                        found.append((used, t))
+        return found
 
     def plan_lines(self):
         marks = {"done": (ui.OK, "✓"), "in_progress": (ui.WARN, "▸"), "pending": (ui.DIM, "○")}
@@ -1276,6 +1345,10 @@ class Tools:
 
     def t_list_dir(self, path=".", depth=1):
         root = self.path(path)
+        if not os.path.exists(root):
+            return missing_path(root)
+        if not os.path.isdir(root):
+            return "Error: %s is a file, not a folder - use read_file." % root
         depth = max(1, min(int(depth or 1), 3))
         out, count = [], 0
         for dp, dns, fns in os.walk(root):
@@ -1300,11 +1373,15 @@ class Tools:
             out = sorted([d + "/" for d in os.listdir(root) if os.path.isdir(os.path.join(root, d))]) + \
                 [l for l in out if not l.endswith("/")]
         ui.out("    " + ui.DIM + "└ %d entries" % len(out) + ui.R)
+        if not out:
+            return root + "\n(empty folder - it exists, but has nothing in it)"
         return root + "\n" + clip("\n".join(out))
 
     def t_search_files(self, pattern, path=".", glob=None, max_results=100):
         rx = re.compile(pattern)
         root = self.path(path)
+        if not os.path.exists(root):
+            return missing_path(root)
         max_results = max(1, min(int(max_results or 100), 500))
         hits, scanned = [], 0
         targets = [(os.path.dirname(root), [], [os.path.basename(root)])] if os.path.isfile(root) else os.walk(root)

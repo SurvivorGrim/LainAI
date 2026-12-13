@@ -80,7 +80,7 @@ _ERR = re.compile(r"error|failed|out of memory|unable to|cannot", re.I)
 
 
 MTP_MIN_BUILD = 9235      # llama.cpp release with working MTP drafting (draft-mtp, --spec-draft-n-max)
-NO_MTP_FILE = os.path.join("data", "no-mtp")   # create this file on the drive to switch MTP drafting off
+MTP_FILE = os.path.join("data", "mtp")   # MTP drafting is opt-in: create this empty file on the drive to switch it on
 
 
 def gguf_has_mtp(path):
@@ -179,8 +179,8 @@ class Engine:
         self.sampling, self.ctx, self.mmproj = list(sampling), ctx, mmproj
 
     def mtp_ok(self, model_path):
-        """MTP drafting when the model has the heads, the engine is new enough and the drive hasn't switched it off."""
-        if os.path.exists(os.path.join(self.root, NO_MTP_FILE)):
+        """MTP drafting only when switched on (data/mtp), the model has the heads and the engine is new enough."""
+        if not os.path.exists(os.path.join(self.root, MTP_FILE)):
             return False
         m = re.fullmatch(r"b(\d+)", self.version or "")
         return bool(m and int(m.group(1)) >= MTP_MIN_BUILD) and gguf_has_mtp(model_path)

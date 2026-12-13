@@ -297,6 +297,10 @@ def find_dev_copy(cwd):
 
 
 SUMMARY = "(Summary of the earlier conversation, written to save context:)"
+_REQ_PATH = re.compile(r"(?<![\w.:/-])((?:~|\$HOME)(?:/[^\s'\"`,;()<>]*)?|"
+                       r"/(?:home|Users|mnt|media|opt|srv|root|tmp|var|etc|usr|data|run)(?:/[^\s'\"`,;()<>]*)?|"
+                       r"[A-Za-z]:\\[^\s'\"`,;()<>]*)")
+_TASK_START = re.compile(r"\(Lain app: this is an? [^.\n]{1,40} task\. The app runs it in phases")
 MATERIAL = "Material the user gave earlier, kept word for word (use it - don't ask for it again):"
 MATERIAL_MIN = 600         # a user message this long is pasted material (a posting, a document, a log), not chat
 TRACK_DONE = {"troubleshoot": "troubleshooting", "change": "change", "review": "review"}
@@ -525,10 +529,13 @@ class Agent:
     def _context_lines(self):
         """Memory, after-reboot results and library status for the system prompt."""
         out = []
-        mem = self.tools.memory.prompt_block() if self.tools.memory else ""
+        mem = self.tools.memory.prompt_block(getattr(self, "mem_focus", "")) if self.tools.memory else ""
+        self.mem_block = mem
         if mem:
             out += ["Your memory (notes you saved in earlier sessions - facts, but they may be outdated: verify "
-                    "before relying on one for a change):", mem, ""]
+                    "before relying on one for a change). Notes about past projects are background, not part of the "
+                    "current request: don't open, copy from or model the work on a past project unless the user "
+                    "names it.", mem, ""]
         if getattr(self, "reboot_results", ""):
             out += ["Checks you registered for after the reboot ran when Lain started:", self.reboot_results, ""]
         if self.tools.docs:
@@ -647,14 +654,16 @@ class Agent:
         else:
             cut = users[len(users) // 2] if len(users) > 2 else users[-1]   # summarise the older half
         old = self.messages[1:cut]
-        material = self._material(old)
+        task_start = self._task_start()
+        material = self._material(old, task_start)
         parts, size = [], 0
-        for m in old:
+        for i, m in enumerate(old, 1):
             c = _text_of(m.get("content"))
             if m["role"] == "user" and c.startswith(SUMMARY) and MATERIAL in c:
                 c = c.split("\n\n" + MATERIAL, 1)[0]          # the kept material is carried over below, not summarised
             elif m["role"] == "user" and len(_user_words(c)) >= MATERIAL_MIN and not c.startswith("(Lain app"):
-                c = _user_words(c)[:400] + " [... pasted material, kept word for word]"
+                c = _user_words(c)[:400] + (" [... pasted material, kept word for word]" if i >= task_start else
+                                            " [... from an earlier task, moved to the notes]")
             if m["role"] == "tool":
                 c = c[:600]
             elif m["role"] == "assistant" and m.get("tool_calls"):
@@ -669,8 +678,10 @@ class Agent:
                   {"role": "user", "content": "Summarise this earlier part of a session between a user and an AI "
                    "assistant working on their computer. Keep: what the user asked for and decided, facts found "
                    "about the system (paths, services, versions, causes), what was changed (paths, commands) and how "
-                   "to undo it, what worked, what failed, and what is still open. Drop chit-chat. Max 350 words, "
-                   "plain bullet points.\n\n" + "\n".join(parts)}]
+                   "to undo it, what worked, what failed, and what is still open. If the user moved on to a different task "
+                   "or project, say so plainly: name the earlier one as finished/left and make clear the latest "
+                   "request is the current task - never merge two projects' paths or requirements. Drop chit-chat. "
+                   "Max 350 words, plain bullet points.\n\n" + "\n".join(parts)}]
         ui.out(ui.DIM + "  (context is filling up - summarising the older part of the conversation)" + ui.R)
         try:
             msg, err = self.complete(prompt, use_tools=False, quiet=True)
@@ -685,35 +696,54 @@ class Agent:
         self.turn_start -= (cut - 1) - 2
         return True
 
-    def _material(self, old):
+    def _task_start(self):
+        """Index of the message that started the current phased task (0 = none in the history any more)."""
+        for i in range(len(self.messages) - 1, 0, -1):
+            m = self.messages[i]
+            if m["role"] == "user" and _TASK_START.search(_text_of(m.get("content"))):
+                return i
+        return 0
+
+    def _material(self, old, task_start=0):
         """Long things the user pasted (job postings, documents, logs, specs) are the task's source material:
         a summary would lose exactly the details the task needs, so they're carried over word for word. If they
-        don't fit in a quarter of the window, the rest goes to the session notes, readable with notes(read)."""
-        items = []
-        for m in old:
+        don't fit in a quarter of the window, the rest goes to the session notes, readable with notes(read).
+        Material belongs to its task: what was given before the current task started (old[i] with index <
+        task_start) goes to the notes, so an earlier project's request is never restated as the current one."""
+        items, stale = [], []
+        for i, m in enumerate(old, 1):
             c = _text_of(m.get("content"))
             if m["role"] != "user":
                 continue
+            dest = items if i >= task_start else stale
             if c.startswith(SUMMARY) and MATERIAL in c:
-                items.extend(_user_words(x) for x in c.split("\n\n" + MATERIAL, 1)[1].split("\n\n---\n\n")
-                             if len(_user_words(x)) >= MATERIAL_MIN)   # drops items an older version kept by mistake
+                dest.extend(_user_words(x) for x in c.split("\n\n" + MATERIAL, 1)[1].split("\n\n---\n\n")
+                            if len(_user_words(x)) >= MATERIAL_MIN)   # drops items an older version kept by mistake
             elif len(_user_words(c)) >= MATERIAL_MIN and not c.startswith("(Lain app") and not c.startswith(SUMMARY):
-                items.append(_user_words(c))
+                dest.append(_user_words(c))
+        note = ""
+        if stale and self.tools.notes_file:
+            try:
+                with open(self.tools.notes_file, "a", encoding="utf-8") as f:
+                    for it in stale:
+                        f.write("\n## from an EARLIER task (not the current request)\n%s\n" % it)
+                note = "\n(Material from earlier tasks is in your notes - it is NOT part of the current request.)"
+            except OSError:
+                pass
         if not items:
-            return ""
+            return note
         budget, kept, spilled = int(self.n_ctx * 3.2 * 0.25), [], []
         for it in reversed(items):                         # the newest material matters most
             if sum(len(k) for k in kept) + len(it) <= budget:
                 kept.insert(0, it)
             else:
                 spilled.insert(0, it)
-        note = ""
         if spilled and self.tools.notes_file:
             try:
                 with open(self.tools.notes_file, "a", encoding="utf-8") as f:
                     for it in spilled:
                         f.write("\n## material the user gave (moved here to save context)\n%s\n" % it)
-                note = "\n(%d more pasted item(s) were moved to your notes - read them with notes action=read.)" % len(spilled)
+                note += "\n(%d more pasted item(s) were moved to your notes - read them with notes action=read.)" % len(spilled)
             except OSError:
                 pass
         return "\n\n" + MATERIAL + "\n\n" + "\n\n---\n\n".join(kept) + note if kept else note
@@ -992,6 +1022,8 @@ class Agent:
                          "brings back the earlier conversation.)")
         else:
             text_note = ""
+        anchor = self._task_anchor(text)
+        text_note += ("\n\n" + anchor) if anchor else ""
         track = self.track_override or classify(text, self.pick.get("job"))
         if not self.track_override and track == "troubleshoot" and _GIVEN_FIX.search(text):
             track = "change"                  # the user already gave the cause and the fix: no diagnosis round
@@ -1003,9 +1035,43 @@ class Agent:
             return text_note
         ctx = t.knowledge.context_for(text) if t.knowledge else ""
         note = f.start(track, text, t.journal.request + 1 if t.journal else None, ctx)
+        f.anchor = anchor
         ui.out(f.banner())
         ui.out(ui.DIM + "  (/track quick handles it as a plain request · /why shows progress)" + ui.R)
         return text_note + "\n\n" + note
+
+    def _task_anchor(self, text):
+        """The folders/files the user named in a new request become the task's anchor: repeated in every phase,
+        and tools warn when a path is a near-miss of them. Also refocuses memory on what this request is about."""
+        t = self.tools
+        home = os.path.normpath(os.path.expanduser("~"))
+        paths = []
+        for raw in _REQ_PATH.findall(_user_words(text)):
+            p = t.path(raw.rstrip(".,:;!?)]}'\""))
+            if p != home and p not in paths and os.path.dirname(p) != p:
+                paths.append(p)
+        if paths:
+            t.task_paths, t.near_miss_warned = paths[:4], set()
+        self.mem_focus = text + " " + " ".join(t.task_paths)
+        if t.memory and t.memory.prompt_block(self.mem_focus) != getattr(self, "mem_block", None):
+            self.messages[0]["content"] = self.system_prompt()
+        if not paths:
+            return ""
+        bits = []
+        for p in paths[:4]:
+            if os.path.isdir(p):
+                try:
+                    n = len(os.listdir(p))
+                except OSError:
+                    n = -1
+                state = "folder, exists, %s" % ("empty" if n == 0 else "%d entries" % n if n > 0 else "not readable")
+            elif os.path.exists(p):
+                state = "file, exists"
+            else:
+                state = "does NOT exist yet - create it with exactly this name if the task needs it"
+            bits.append("%s (%s)" % (p, state))
+        return ("(Lain app: the user named this location for the task - use it spelled exactly like this: %s. Work "
+                "there, not in other project folders or past projects, unless the user names them.)" % "; ".join(bits))
 
     def escalate(self, what):
         """Called when a plain (quick) request tries to change something. Changes always go through a plan the

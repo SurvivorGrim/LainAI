@@ -62,8 +62,9 @@ The app also does things the model can't skip:
   file:line references.
 - **Code search by shape** with [ast-grep](https://ast-grep.github.io): every call or definition of a form,
   across line breaks, without hits in comments or strings.
-- **Faster replies with MTP**: models that carry their own multi-token prediction heads (Qwen3.8-27B) draft
-  several tokens at once. Lain switches it on by itself and falls back if the engine can't load it.
+- **Faster replies with MTP** (experimental, off by default): models that carry their own multi-token
+  prediction heads (Qwen3.8-27B) can draft several tokens at once. An empty file `data/mtp` switches it on;
+  Lain falls back if the engine can't load it.
 - **Memory** in the vault: how each computer is set up and your preferences, carried into the next session.
 - **Offline docs**: man pages, `--help`, and downloadable libraries (Arch Wiki, DevDocs, Stack Exchange,
   Wikipedia) through [Kiwix](https://kiwix.org).

@@ -5,6 +5,23 @@ The version lives in the `VERSION` file. When `VERSION` on the `main` branch is 
 Lain offers the update at start-up (and in menu `u`), showing the short summary at the top of that
 version's section below.
 
+## 2.1.1 (2026-12-13)
+
+Lain keeps track of which folder and which task she's working on.
+
+- **Missing folders are reported as missing.** `list_dir` and `search_files` on a path that doesn't exist now
+  say so (with the nearest existing folder and similar names) instead of returning an empty listing, so a
+  missing folder is no longer mistaken for an empty one. Empty folders are labelled as empty.
+- **The task's folder is pinned.** Paths named in a request are repeated in every phase, and a path that looks
+  like a misspelling of them (or a similarly named sibling folder) gets a warning; a change there is held
+  back once so the spelling can be checked.
+- **Pasted material stays with its task.** Long pasted text is still kept word for word through context
+  summaries, but only for the task it belongs to. Material from an earlier task goes to the notes, so an old
+  project's request is never restated as the current one. Summaries now say plainly when the user moved on.
+- **Memory stays on topic.** Notes about a project folder only reach the prompt when the request names that
+  project; notes about past projects are marked as background.
+- **MTP drafting is now opt-in** (empty file `data/mtp`) while it's being benchmarked.
+
 ## 2.1.0 (2026-12-13)
 
 Lain reads things bigger than her memory, searches code by shape, finds what she learned by meaning, and

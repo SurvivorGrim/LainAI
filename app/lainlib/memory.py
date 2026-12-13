@@ -14,6 +14,17 @@ def _norm(s):
     return re.sub(r"[^a-z0-9]+", " ", s.lower()).strip()
 
 
+# Standard folders in a home directory: notes about them are about the machine, not about one project.
+_STD_HOME = {"documents", "downloads", "desktop", "pictures", "music", "videos", "public", "templates", "bin",
+             "snap", "appdata", ".config", ".local", ".cache", ".ssh", ".var", "onedrive"}
+_HOME_SUB = re.compile(r"(?:~|\$HOME|/home/[^/\s]+|/Users/[^/\s]+|[A-Za-z]:\\Users\\[^\\\s]+)[/\\]([\w.-]+)")
+
+
+def project_dirs(line):
+    """Project folder names a note is about: folders straight under a home directory that aren't standard ones."""
+    return sorted({m for m in _HOME_SUB.findall(line) if m.lower() not in _STD_HOME and not m.startswith(".")})
+
+
 class Memory:
     def __init__(self, store_dir, host=None):
         self.dir = store_dir
@@ -95,10 +106,23 @@ class Memory:
         hits.sort(key=lambda x: -x[0])
         return [(s, l) for _, s, l in hits[:limit]]
 
-    def prompt_block(self):
+    def prompt_block(self, focus=None):
+        """Notes for the system prompt. Notes about a project folder (~/somegame) only come in when the current
+        request names that folder (focus) - otherwise a past project pulls the model into unrelated work."""
         mach, gen = self._read("machine"), self._read("general")
+        hidden = 0
+        if focus is not None:
+            f = focus.lower()
+            keep = []
+            for l in mach:
+                projs = project_dirs(l)
+                if projs and not any(n.lower() in f for n in projs):
+                    hidden += 1
+                    continue
+                keep.append(l)
+            mach = keep
         if not mach and not gen:
-            return ""
+            return "(%d notes about other projects not shown - recall finds them)" % hidden if hidden else ""
         out = []
         if gen:
             out += ["About the user:"] + gen
@@ -113,6 +137,8 @@ class Memory:
                     break
                 keep.append(l)
             text = "\n".join(reversed(keep)) + "\n(older notes not shown - use recall to search them)"
+        if hidden:
+            text += "\n(%d notes about other projects not shown - recall finds them if the user asks)" % hidden
         return text
 
     # ------------------------------------------------------------------ after-reboot checks

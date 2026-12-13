@@ -199,6 +199,7 @@ class Flow:
         self.budget_warned = False
         self.budget_grace = 0       # step count the user OK'd at a budget checkpoint (0 = none yet)
         self.playbook_saved = False
+        self.anchor = ""            # the location the user named for this task (repeated in every phase)
 
     # ------------------------------------------------------------------ state
     def active(self):
@@ -273,6 +274,8 @@ class Flow:
             t += "\n" + PERF_NOTE
         if self.phase == "plan" and self.looks_matter():
             t += "\n" + LOOKS_NOTE
+        if getattr(self, "anchor", ""):
+            t += "\n" + self.anchor.strip("()").replace("Lain app: ", "Reminder: ", 1)
         if inf["readonly"]:
             t += "\nThis phase is READ-ONLY: changing commands are refused by the app."
         return t
