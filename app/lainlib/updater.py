@@ -385,6 +385,25 @@ def check(root):
                               "bytes": sum(p["size"] for p in plan), "tag": t, "plan": plan})
     except (OSError, ValueError, KeyError):
         pass
+    from . import retrieval
+    gone = retrieval.missing(root)
+    if gone:
+        try:
+            files = []
+            for kind in gone:
+                h = retrieval.HELPERS[kind]
+                tree = get_json("%s/api/models/%s/tree/main" % (HF, h["repo"]))
+                e = next(x for x in tree if x.get("path") == h["file"])
+                files.append({"repo": h["repo"], "file": h["file"], "sha": e["lfs"]["oid"], "size": int(e["size"])})
+            items.append({"kind": "helpers", "label": "Search helpers", "detail": "search by meaning (CPU, %d models)" % len(files),
+                          "bytes": sum(f["size"] for f in files), "files": files})
+        except (OSError, ValueError, KeyError, StopIteration):
+            pass
+    from . import codetools
+    if codetools.needs_install(root):
+        items.append({"kind": "codetools", "label": "Code tools", "detail": "%s -> %s" % (
+            codetools.installed_version(root) or "none", "ast-grep, ruff, shellcheck"),
+                      "bytes": codetools.download_size()})
     return items, cur, cur_age
 
 
@@ -433,6 +452,15 @@ def run(root):
                 failed |= not _install_engine(root, it, tmp)
             elif it["kind"] == "age":
                 failed |= not _install_age(root, it, tmp)
+            elif it["kind"] == "helpers":
+                os.makedirs(os.path.join(root, "models", "helpers"), exist_ok=True)
+                for f in it["files"]:
+                    failed |= not download("%s/%s/resolve/main/%s" % (HF, f["repo"], f["file"]),
+                                           os.path.join(root, "models", "helpers", f["file"]), f["sha"], f["size"],
+                                           "search helper - " + f["file"])
+            elif it["kind"] == "codetools":
+                from . import codetools
+                failed |= not codetools.install(root, tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     ui.out()

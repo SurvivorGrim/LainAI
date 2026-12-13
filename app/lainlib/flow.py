@@ -24,7 +24,7 @@ from . import ui
 
 IS_WIN = __import__("os").name == "nt"
 
-READ_TOOLS = {"read_file", "list_dir", "search_files", "find_files", "outline", "document_info", "system_info",
+READ_TOOLS = {"read_file", "list_dir", "search_files", "deep_read", "code_search", "find_files", "outline", "document_info", "system_info",
               "service_health",              "security_overview", "hardware_info", "net_diag", "package_info", "docs", "git", "measure",
               "job_status", "recall", "notes", "web_search", "fetch_url", "view_image", "screenshot", "zoom",
               "run_command", "remember", "forget", "learn"}
@@ -80,7 +80,9 @@ PHASES = {
         "tools": READ_TOOLS | WRITE_TOOLS | {"phase_done", "second_opinion"},
         "goal": "Carry out the APPROVED plan, one step at a time, in order. After each step run its check. Test "
                 "safely first where the plan says so. Don't change anything outside the plan - if the plan turns "
-                "out wrong, stop and say so instead of improvising.",
+                "out wrong, stop and say so instead of improvising. Never change a value the user specified (a size, name, "
+                "path, version) to work around a problem - ask first. When a change has no effect, check that the "
+                "code you changed actually runs (print the condition's values) before editing again.",
         "exit": "phase_done when every step is done and checked.",
     },
     "verify": {
@@ -150,6 +152,19 @@ def classify(text, job):
 
 
 _QUOTED_TILDE = re.compile(r"""['"]~/""")
+_PERF = re.compile(r"\b(slow\w*|performance|perf|fps|frame ?rates?|lag\w*|stutter\w*|sluggish|speed (it |this )?up|"
+                   r"faster|optimi[sz]\w*|cpu (use|usage|load)|latency|choppy)\b", re.I)
+_LOOKS = re.compile(r"\b(a?e?sth?etics?|asthetic|look(s|ing)? (the )?same|same look|look and feel|appearance|visuals?|"
+                    r"animation|how it looks)\b", re.I)
+_MEASURES = re.compile(r"\b(fps|frames?|ms|msec|seconds?|time[ds]?|timeit|perf_counter|cprofile|profile|benchmark|"
+                       r"measure\w*|cpu|%|per ?sec\w*|latency|duration)\b", re.I)
+PERF_NOTE = ("This is a PERFORMANCE task: measure before you change anything. Get a baseline in numbers for the "
+             "thing the user called slow (frames per second / ms per frame, the time an operation takes, CPU use - "
+             "e.g. a frame timer, python -m cProfile -s cumtime, the measure tool) and find where the time actually "
+             "goes. Guesses about what 'should' be slow don't count. The plan needs a criterion that measures the same "
+             "number again, so before/after can be compared.")
+LOOKS_NOTE = ("The user cares how it LOOKS: the result must look the same as before (or as they described). The plan "
+              "needs an 'ask:' criterion so the user confirms the look - you can't judge that from code or numbers.")
 
 
 def _first_line(result, n=170):
@@ -241,9 +256,23 @@ class Flow:
             note.append(context)
         return "\n".join(note) + ")"
 
+    def _said(self):
+        """Everything the user said in this task (the request and their observations)."""
+        return "\n".join([self.request or ""] + [e["summary"] for e in self.evidence if e["src"] == "user"])
+
+    def perf_task(self):
+        return bool(_PERF.search(self._said()))
+
+    def looks_matter(self):
+        return bool(_LOOKS.search(self._said()))
+
     def phase_text(self):
         inf = self.info()
         t = "Goal: %s\nTo finish this phase: %s" % (inf["goal"], inf["exit"])
+        if self.phase in ("investigate", "diagnose", "plan") and self.perf_task():
+            t += "\n" + PERF_NOTE
+        if self.phase == "plan" and self.looks_matter():
+            t += "\n" + LOOKS_NOTE
         if inf["readonly"]:
             t += "\nThis phase is READ-ONLY: changing commands are refused by the app."
         return t
@@ -344,6 +373,14 @@ class Flow:
         for n, c in enumerate(criteria, 1):
             if _QUOTED_TILDE.search(c["command"]):
                 problems.append("criterion %d has '~/' inside quotes, which isn't expanded - use the full path" % n)
+        if self.perf_task() and not any(_MEASURES.search("%s %s %s" % (c.get("what", ""), c["command"], c.get("expect", "")))
+                                         for c in criteria):
+            problems.append("this is a performance task - add a criterion that measures the same number as your "
+                            "baseline (fps, ms per frame, seconds, CPU %) so before/after can be compared")
+        if self.looks_matter() and not any(str(c.get("expect", "")).startswith("ask:") for c in criteria):
+            problems.append("the user cares how it looks - add a criterion with expect 'ask:Does it look the same as "
+                            "before?' and a command that starts the program (in the background, with a time limit) "
+                            "so they can see it")
         if problems:
             return "Error: the plan isn't complete: %s. Fix these and send the whole plan again." % "; ".join(problems)
         self.plan = {"steps": steps, "scope": str(scope)[:300], "safe_test": str(safe_test)[:300]}

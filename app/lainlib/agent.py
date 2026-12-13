@@ -100,7 +100,7 @@ CORE_RULES = [
     "- Format for a terminal: short paragraphs, plain lists, fenced code blocks.",
     "Your tools - use the right one instead of improvising with shell commands:",
     "- Finding things: find_files (by name), search_files (by content), outline (a file's structure, then read "
-    "only the lines you need). Never guess a path - find it.",
+    "only the lines you need). Never guess a path, or a name (a setting, function, attribute) - find it in the code.",
     "- Knowing things: docs (man pages, --help, offline libraries) before you guess an option or syntax; "
     "package_info for what a program is and where it came from; hardware_info, net_diag, service_health, "
     "security_overview for the system.",
@@ -135,6 +135,15 @@ JOB_HINTS = {
         "weren't asked to touch, and don't add features nobody asked for.",
         "- For bugs: reproduce first, find the root cause, fix that - not the symptom.",
         "- After a change, run the tests, the build, or the program to prove it works. If you can't, say so.",
+        "- GUI programs (games, windows, display modes): 'it started without errors' proves nothing about how it "
+        "looks. Bound it so it ends by itself - 'timeout 10 PROGRAM & sleep 4; <check the window>' (see Display "
+        "above: its size and fullscreen state, or a screenshot). Ask the user only for what you can't check yourself.",
+        "- Projects with their own virtualenv (venv/, .venv/, *_venv/): run everything with that python "
+        "(./venv/bin/python), never the system python3 - the system one lacks the project's packages.",
+        "- A check proves something only if its output could have come out differently: print the value before AND "
+        "after (separate variables), compare against the original, measure instead of assuming.",
+        "- A change that had no effect usually means the code you changed isn't the code that runs: check which "
+        "branch runs by printing the settings/conditions that select it, before editing again.",
         "- Never discard the user's work: no `git reset --hard`, `git checkout --`, `git clean` or force-push "
         "without asking.",
     ],
@@ -296,6 +305,9 @@ TRACK_DONE = {"troubleshoot": "troubleshooting", "change": "change", "review": "
 _GET_ON = re.compile(r"\b(just (do|make|generate|build|fix|run|write|go|change|try)|(hell|endless) ?loop|"
                      r"going (round )?in circles|stop (analy[sz]\w*|investigat\w*|diagnos\w*|plann\w*|looping)|"
                      r"skip (the )?(analysis|investigat\w*|diagnos\w*|research)|enough (analysis|investigating))\b", re.I)
+_STILL = re.compile(r"\b(still|same (problem|issue|thing|result)|didn'?t (work|help|change|fix|do anything)|"
+                    r"doesn'?t (work|help)|not (fixed|working|changed)|no (change|difference)|nothing changed|"
+                    r"same as before)\b", re.I)
 _CONTINUE = re.compile(r"^\W*(continue|resume|keep going|pick up|carry on|back to)\b", re.I)
 _GIVEN_FIX = re.compile(r"(^|\n)\s*(\*\*)?(fix|the fix|solution|how to fix( it)?)(\*\*)?\s*:|\bthe fix is\b", re.I)
 _APPROVE = re.compile(r"^\s*(y|yes|yep|yeah|ok|okay|a|approve[d]?|go|go ahead|go for it|do it|sure|lgtm|"
@@ -314,6 +326,49 @@ def _text_of(content):
     if isinstance(content, list):
         return " ".join(p.get("text", "") if p.get("type") == "text" else "[image]" for p in content)
     return content or ""
+
+
+_APP_NOTE = re.compile(r"\n\n\((Lain app[: ]|Hint from the user)")
+
+
+def _user_words(text):
+    """What the user actually typed: without the notes the app appends to their message (phase instructions,
+    observation IDs). Those notes are long - counting them made short requests look like pasted material."""
+    return _APP_NOTE.split(text or "", 1)[0].strip()
+
+
+# A tool call the model wrote into its text instead of making it (Qwen XML or Hermes JSON style). The engine only
+# turns these into real calls when tools are offered, so in tool-free turns they'd sit in the history looking done.
+_TEXT_CALL = re.compile(r"<tool_call>\s*(.*?)\s*(</tool_call>|$)|<function=[\w.-]+>.*?(</function>|$)", re.S)
+_XML_FN = re.compile(r"<function=([\w.-]+)>(.*?)(?:</function>|$)", re.S)
+_XML_PARAM = re.compile(r"<parameter=([\w.-]+)>\n?(.*?)\n?(?:</parameter>|(?=<parameter=)|$)", re.S)
+
+
+def _text_calls(content):
+    """Split text-written tool calls out of a reply: (text without them, [(name, args dict)])."""
+    calls = []
+    for m in _TEXT_CALL.finditer(content or ""):
+        block = m.group(0)
+        fn = _XML_FN.search(block)
+        if fn:
+            args = {}
+            for p in _XML_PARAM.finditer(fn.group(2)):
+                v = p.group(2)
+                try:
+                    v = json.loads(v) if re.match(r"\s*([\[{\d-]|true\b|false\b|null\b)", v) else v
+                except ValueError:
+                    pass
+                args[p.group(1)] = v
+            calls.append((fn.group(1), args))
+        else:
+            try:
+                j = json.loads(m.group(1) or "")
+                if isinstance(j, dict) and j.get("name"):
+                    a = j.get("arguments") or j.get("parameters") or {}
+                    calls.append((j["name"], json.loads(a) if isinstance(a, str) else a))
+            except ValueError:
+                pass
+    return _TEXT_CALL.sub("", content or "").strip(), calls
 
 
 class Agent:
@@ -344,6 +399,7 @@ class Agent:
         """Journal, memory, notes, docs and background jobs - each optional: Lain works without any of them."""
         t, work = self.tools, getattr(self.vault, "work", "")
         t.second_opinion = lambda q: self.second_opinion(q)
+        t.deep_reader = self.deep_read
         t.flow = self.flow
         t.flow_tool = self.flow_tool
         if self.pick.get("job") in ("SysAdmin", "Coding"):
@@ -362,6 +418,11 @@ class Agent:
                     setattr(t, what, make())
                 except Exception as e:
                     ui.out(ui.DIM + "  (%s unavailable: %s)" % (what, e) + ui.R)
+        if t.knowledge and t.knowledge.retriever is None and t.scratch:
+            from . import retrieval
+            if len(retrieval.missing(APP_ROOT)) < len(retrieval.HELPERS):
+                t.knowledge.retriever = retrieval.Retriever(APP_ROOT, self.engine.exe, t.scratch,
+                                                            os.path.join(t.knowledge.dir, "vectors.json"))
         if work and not t.notes_file:
             os.makedirs(os.path.join(work, "notes"), exist_ok=True)
             t.notes_file = os.path.join(work, "notes", stamp + ".md")
@@ -374,6 +435,8 @@ class Agent:
             t.jobs.stop_all()
         if t.docs:
             t.docs.stop()
+        if t.knowledge and t.knowledge.retriever:
+            t.knowledge.retriever.stop()
 
     # ------------------------------------------------------------------ setup
     def _ensure_engine(self):
@@ -405,6 +468,7 @@ class Agent:
             "- The user's private encrypted files folder (inside the vault): %s" % self.vault.files_dir(),
             "- Hardware: %s, %.0f GB RAM, GPU %s" % (h["cpu"], h["ram"], h["gpu_name"]),
             "- Now: %s" % now.strftime("%A %Y-%m-%d %H:%M %Z"),
+            self._display_line(),
             "- Internet: %s" % ("connected to the Wired (web_search, fetch_url available)" if self.online
                                 else "offline - you cannot access the web"),
             "",
@@ -438,6 +502,25 @@ class Agent:
             "images, and don't install other image generators (pip diffusers, Stable Diffusion) unless the user asks "
             "for exactly that.",
         ] if self.tools.image_gen else []) + [""] + PERSONA)
+
+    def _display_line(self):
+        """Is there a screen? Small models otherwise guess 'headless' and skip checking a GUI they just started."""
+        shot = "screenshot" if self.tools.vision else ""
+        if os.name == "nt":
+            return ("- Display: Windows desktop - windows you open appear on the user's screen%s" %
+                    ("; check them with screenshot" if shot else ""))
+        way, x11 = os.environ.get("WAYLAND_DISPLAY"), os.environ.get("DISPLAY")
+        if not (way or x11):
+            return "- Display: none (no DISPLAY/WAYLAND_DISPLAY) - GUI programs can't open a window here"
+        how = [shot] if shot else []
+        if x11:
+            how.append("xwininfo -root -tree | grep -i TITLE (size, position) and xprop -name 'TITLE' _NET_WM_STATE "
+                       "(fullscreen/maximized)" + (" - works for X11 apps under XWayland, which is where SDL/pygame "
+                                                   "windows open by default" if way else ""))
+        return ("- Display: graphical desktop (%s) - this is NOT headless. GUI programs you start open on the user's "
+                "screen. Check a window with %s." % (
+                    ("Wayland %s, XWayland DISPLAY=%s" % (way, x11) if x11 else "Wayland %s" % way) if way
+                    else "X11 DISPLAY=%s" % x11, " or ".join(how) or "the user's eyes - ask them"))
 
     def _context_lines(self):
         """Memory, after-reboot results and library status for the system prompt."""
@@ -570,8 +653,8 @@ class Agent:
             c = _text_of(m.get("content"))
             if m["role"] == "user" and c.startswith(SUMMARY) and MATERIAL in c:
                 c = c.split("\n\n" + MATERIAL, 1)[0]          # the kept material is carried over below, not summarised
-            elif m["role"] == "user" and len(c) >= MATERIAL_MIN and not c.startswith("(Lain app"):
-                c = c[:400] + " [... pasted material, kept word for word]"
+            elif m["role"] == "user" and len(_user_words(c)) >= MATERIAL_MIN and not c.startswith("(Lain app"):
+                c = _user_words(c)[:400] + " [... pasted material, kept word for word]"
             if m["role"] == "tool":
                 c = c[:600]
             elif m["role"] == "assistant" and m.get("tool_calls"):
@@ -612,9 +695,10 @@ class Agent:
             if m["role"] != "user":
                 continue
             if c.startswith(SUMMARY) and MATERIAL in c:
-                items.extend(x for x in c.split("\n\n" + MATERIAL, 1)[1].split("\n\n---\n\n") if x.strip())
-            elif len(c) >= MATERIAL_MIN and not c.startswith("(Lain app") and not c.startswith(SUMMARY):
-                items.append(c.strip())
+                items.extend(_user_words(x) for x in c.split("\n\n" + MATERIAL, 1)[1].split("\n\n---\n\n")
+                             if len(_user_words(x)) >= MATERIAL_MIN)   # drops items an older version kept by mistake
+            elif len(_user_words(c)) >= MATERIAL_MIN and not c.startswith("(Lain app") and not c.startswith(SUMMARY):
+                items.append(_user_words(c))
         if not items:
             return ""
         budget, kept, spilled = int(self.n_ctx * 3.2 * 0.25), [], []
@@ -802,7 +886,19 @@ class Agent:
                 content = ["".join(content)[:3000] + "\n[stopped by the app: the output was repeating]"]
         if content and not quiet and not "".join(content).endswith("\n"):
             ui.out()
-        msg = {"role": "assistant", "content": "".join(content) or None}
+        text = "".join(content)
+        if not interrupted and not self._runaway and ("<tool_call>" in text or "<function=" in text):
+            text, written = _text_calls(text)
+            if written and use_tools and not calls:
+                # the engine didn't parse them: make them the real calls they were meant to be
+                for i, (name, args) in enumerate(written):
+                    calls[i] = {"id": "call_text_%d" % i, "name": name, "args": json.dumps(args)}
+            elif written:
+                # a tool-free turn (summary, hint reply, step-back): nothing ran - say so, or she'd think it did
+                text = (text + "\n" if text else "") + (
+                    "[Lain app: you wrote %s as text in this reply - it did NOT run (no tools here). Nothing changed.]"
+                    % ", ".join(n for n, _ in written))
+        msg = {"role": "assistant", "content": text or None}
         if reasoning:
             msg["reasoning_content"] = "".join(reasoning)
         if calls and not interrupted:
@@ -875,6 +971,18 @@ class Agent:
                         "the task to the PLAN phase - use what you already know and what the user told you.\n%s)" % (
                             uid, f.phase_text()))
             ui.out(f.banner())
+            if f.phase in ("execute", "verify", "report") and _STILL.search(text) and t.journal \
+                    and t.journal.last_request_with_changes() is not None:
+                return ("\n\n(Lain app: this message is %s - an observation from the user. Current phase: %s. If they're "
+                        "saying your change did NOT fix it, don't stack another edit on the same spot. First, read-only:\n"
+                        "1. List the causes found earlier in this task (your notes, the summary, the evidence) and "
+                        "check each one is really gone in the files as they are NOW.\n"
+                        "2. Prove the code you changed actually runs: print the values of the settings/conditions that "
+                        "choose that path (e.g. python -c 'import settings; print(settings.X)') - an edit inside a "
+                        "branch that never runs changes nothing.\n"
+                        "3. Keep what the user asked for (sizes, names, paths, versions) - don't change those to work "
+                        "around the problem; ask first.\n"
+                        "Then fix the real cause.)" % (uid, f.phase))
             return "\n\n(Lain app: this message is %s - an observation from the user. %s Current phase: %s.)" % (
                 uid, "It outranks your own readings." if f.phase in ("investigate", "diagnose") else "", f.phase)
         if len(self.messages) <= 1 and _CONTINUE.match(text):
@@ -916,6 +1024,24 @@ class Agent:
         return ("Not run: changes go through a plan the user approves. The app turned this request into a change task "
                 "and you are now in the PLAN phase.\n" + f.phase_text())
 
+    _PICK_WORDS = {"do", "fix", "apply", "item", "items", "number", "numbers", "num", "no", "option", "options", "and",
+                   "or", "plus", "also", "then", "only", "just", "but", "except", "on", "with", "go", "yes", "ok", "okay",
+                   "try", "take", "pick", "want", "like", "skip", "not", "all", "both", "finding", "findings", "to"}
+    _UNIT_AFTER = re.compile(r"\s*(gb|mb|kb|tb|ghz|mhz|ms|fps|px|x\b|%|seconds?|secs?|minutes?|mins?|hours?|"
+                             r"times|cores?|threads?|gen\b|series|pro\b|max\b|mini\b)", re.I)
+
+    @classmethod
+    def _is_pick(cls, text, m):
+        """Is this number someone picking a finding? Yes when it stands alone, follows punctuation, or follows a
+        picking word (do 1 and 3, items 2,4, all but 2); no when it's part of a name or an amount."""
+        if cls._UNIT_AFTER.match(text, m.end()):
+            return False
+        before = text[:m.start()].rstrip()
+        if not before or before[-1] in ",;:(#&/+-\n":
+            return True
+        w = re.search(r"([A-Za-z]+)$", before)
+        return bool(w) and w.group(1).lower() in cls._PICK_WORDS
+
     def _report_refs(self, text):
         """A short reply with numbers right after a report: spell out which findings they are, so a number can only
         mean one thing (a model once mapped 'yes on 1,2,3' to the wrong list and changed the wrong things)."""
@@ -923,7 +1049,10 @@ class Agent:
         if not rep or len(text) > 240:
             return ""
         nums = []
-        for a, b in re.findall(r"(?<![\d.])(\d{1,2})(?:\s*-\s*(\d{1,2}))?(?![\d.%])", text):
+        for m in re.finditer(r"(?<![\d.])(\d{1,2})(?:\s*-\s*(\d{1,2}))?(?![\d.%])", text):
+            if not self._is_pick(text, m):
+                continue                      # "pi 5", "python 3", "5 GB": a thing's name or a size, not a finding
+            a, b = m.group(1), m.group(2)
             nums += range(int(a), int(b or a) + 1) if not b or int(b) - int(a) < 40 else [int(a)]
         nums = sorted(set(nums))
         if not nums or any(n < 1 or n > len(rep) for n in nums):
@@ -968,6 +1097,34 @@ class Agent:
         for l in text.splitlines():
             ui.out("    " + ui.DIM + l + ui.R)
         return "[second opinion from a fresh review]\n" + text + ("\nWeigh it against the evidence; you decide." if not auto else "")
+
+    def deep_read(self, question, lines, max_parts=24):
+        """deep_read tool: map-reduce over a text bigger than the context, each part in a fresh context."""
+        from . import deepread
+        if not self._ensure_engine():
+            return "Error: engine not available."
+        part_chars = int(min(self.n_ctx * 0.45, 24000) * 3.2)     # ~45% of the window per part (prompt + notes fit)
+
+        def ask(messages, final):
+            msg, err = self.complete(messages, use_tools=False, quiet=True, think=3000 if final else False)
+            if err:
+                raise RuntimeError(err)
+            return (msg or {}).get("content") or ""
+
+        def say(text):
+            ui.clear_line()
+            ui.out("    " + ui.DIM + "└ " + text + ui.R)
+
+        ui.out(ui.ART + "  ◇ deep read: %s lines (fresh context per part)..." % format(len(lines), ",") + ui.R)
+        try:
+            answer, notes, st = deepread.run(question, lines, ask, part_chars, max_parts, say)
+        except RuntimeError as e:
+            return "Error: %s" % e
+        res = "[deep_read: %s lines, %s; %d parts had something relevant]\n%s" % (
+            format(st["lines"], ","), st["coverage"], st["relevant"], answer)
+        if notes:
+            res += "\n\n--- notes per part (to check the answer against) ---\n" + "\n\n".join(notes)
+        return res
 
     # ------------------------------------------------------------------ the phased process
     def flow_tool(self, name, args):
@@ -1225,6 +1382,44 @@ class Agent:
     ASK_AFTER = 6          # failed steps in a row -> pause and ask the user
     CHECK_EVERY = 25       # tool steps in one request -> pause and ask the user
     REPEATS_ASK = 4        # identical read-only look-ups repeated in one request -> pause and ask the user
+    SEARCHES_STEPBACK = 6  # searches without a change in between -> make her step back and test directly
+    _SEARCHES = ("web_search", "docs", "research")
+    _QSTOP = {"the", "a", "an", "to", "in", "on", "of", "for", "and", "or", "how", "what", "is", "with", "not", "site",
+              "do", "does", "can", "i", "it", "set", "use", "using", "via", "vs"}
+
+    @classmethod
+    def _qtokens(cls, args):
+        q = str(args.get("query") or args.get("question") or "").lower()
+        words = (w[:-1] if len(w) > 3 and w.endswith("s") else w for w in re.findall(r"[a-z0-9_]+", q))
+        return frozenset(w for w in words if w not in cls._QSTOP and not w.isdigit())
+
+    @classmethod
+    def _twin_search(cls, args, queries, alike=0.7):
+        """An earlier search in this request that's the same search reworded (70%+ of the words shared)."""
+        t = cls._qtokens(args)
+        if len(t) < 2:
+            return ""
+        return next((q for pt, q in queries if pt and len(t & pt) / len(t | pt) >= alike), "")
+
+    def _step_back(self, what):
+        """She's repeating herself despite the app's notes. A note inside a tool result is easy to skim past; a
+        tool-free turn where she has to say what she knows and what's different next breaks the loop - without
+        waiting for the user to notice."""
+        ui.out(ui.WARN + "  ◆ Lain is repeating herself (%s) - asking her to step back" % what[:80] + ui.R)
+        self.messages.append({"role": "user", "content": (
+            "(Lain app: you keep repeating yourself (%s) and getting nothing new - another try can't tell you anything. "
+            "Step back, without tools, in 2-4 sentences: what do the results you already have tell you? Which of "
+            "your assumptions could be wrong - for example, is the code you're changing really the code that runs, "
+            "or does a setting/condition elsewhere override it? What DIFFERENT step tests that?)" % what)})
+        try:
+            m2, _ = self.complete(use_tools=False, think=False)
+        except KeyboardInterrupt:
+            return
+        if m2 and m2.get("content"):
+            self.messages.append(m2)
+            self.messages.append({"role": "user", "content": "(Lain app: now take that different step.)"})
+        else:
+            self.messages.pop()
     _READ_TOOLS = ("read_file", "list_dir", "search_files", "system_info", "service_health", "security_overview",
                    "web_search", "fetch_url", "find_files", "outline", "document_info", "docs", "package_info", "hardware_info", "git",
                    "recall")
@@ -1340,6 +1535,7 @@ class Agent:
         changed, checked = False, False                    # did this request change anything? finishing check done?
         done, last_change, repeats = {}, 0, 0              # read-only results by call; step of the last change; re-runs
         reported = False                                   # report_findings shown: wait for the user's numbers
+        queries, searches, stepped = [], 0, set()          # searches run (tokens, text); since last change; step-backs
         for _ in range(200):   # hard safety cap; checkpoints below normally stop runaways long before this
             self._trim()
             if not self._ensure_engine():
@@ -1386,6 +1582,7 @@ class Agent:
                 ui.out(ui.DIM + "  (double-checking the work before finishing)" + ui.R)
                 self.messages.append({"role": "user", "content": self._finish_check(waiting, left, doc_task)})
                 continue
+            stuck = None                                   # the call she keeps repeating despite the app's notes
             for tc in msg["tool_calls"]:
                 name = tc["function"]["name"]
                 note = ""
@@ -1420,12 +1617,29 @@ class Agent:
                                 "step instead of repeating yourself.]" % again[0])
                         done[sig] = (again[0] + 1, again[1], again[2])
                         repeats += 1
+                        if again[0] >= 3 and sig not in stepped:   # she ignored "NOT run again" at least once
+                            stuck = head
+                            stepped.add(sig)
                         ui.out("    " + ui.DIM + "(not re-run - same as before, nothing changed since)" + ui.R)
                     elif reported and (name in ("write_file", "edit_file", "multi_edit", "undo") or
                                        (name == "run_command" and self._CHANGES.search(args.get("command", "")))):
                         result = ("Not run: you just showed the user your report. Change nothing until they pick "
                                   "numbers - stop now and wait for their answer.")
                         ui.out("    " + ui.DIM + "(blocked - waiting for you to pick from the report)" + ui.R)
+                    elif name in self._SEARCHES and self._twin_search(args, queries):
+                        twin = self._twin_search(args, queries)
+                        result = ("Not run: you already searched for nearly the same thing (\"%s\") in this request. "
+                                  "Rewording a search won't find more." % twin)
+                        note = (" If several searches haven't turned it up, it probably doesn't exist under that name. "
+                                "Stop searching and test directly: read the code or config that decides this behaviour "
+                                "and print the values it actually uses.")
+                        ui.out("    " + ui.DIM + "(skipped - nearly the same search as before)" + ui.R)
+                        repeats += 1
+                        sig2 = "search-twin:" + twin
+                        if sig2 in stepped and sig2 + ":2" not in stepped:   # the same reworded search, twice
+                            stuck = head
+                            stepped.add(sig2 + ":2")
+                        stepped.add(sig2)
                     elif prev and name != "read_file" and (prev[0] >= 2 or last_ok <= prev[1]):
                         # the same failing call again with nothing changed in between (or a third time): don't run it
                         result = "Not run: you already tried exactly this in this request and it failed%s." % (
@@ -1443,6 +1657,12 @@ class Agent:
                         result = result.replace(key, "[Lain's engine key]")
                     if name == "report_findings" and not result.startswith("Error"):
                         reported = True
+                    if name in self._SEARCHES and not result.startswith(("Not run:", "Error")) \
+                            and not result.startswith("No results (DuckDuckGo may be rate-limiting"):
+                        queries.append((self._qtokens(args), str(args.get("query") or args.get("question") or "")))
+                        searches += 1
+                        if searches and searches % self.SEARCHES_STEPBACK == 0 and not stuck:
+                            stuck = "%d searches since your last change" % searches
                     if again and note.startswith(" [Lain app: NOT run again"):
                         pass                   # served from the saved output
                     elif result.startswith("Not run:"):
@@ -1452,7 +1672,7 @@ class Agent:
                     elif name in self._CHANGERS and not result.startswith("The user declined"):
                         last_ok = n + 1
                         if name != "run_command" or self._CHANGES.search(args.get("command", "")):
-                            changed, last_change = True, n + 1
+                            changed, last_change, searches = True, n + 1, 0
                     if ro and not note and not result.startswith(("Not run:", "Stopped by the user")) \
                             and not self._failed(name, result):
                         if again and again[2] >= last_change and result == again[1]:
@@ -1495,6 +1715,8 @@ class Agent:
             self.save()
             if self.tools.halt:
                 return
+            if stuck:
+                self._step_back(stuck)
             why = ""
             if fails >= self.ASK_AFTER:
                 why = "Lain has failed %d steps in a row - she may be going in circles." % fails
@@ -1526,6 +1748,7 @@ class Agent:
                                           "check, and your next step." % ans})
                     seen.clear()
                     done.clear()
+                    queries.clear()
                     try:
                         m2, _ = self.complete(use_tools=False, think=False)
                     except KeyboardInterrupt:

@@ -50,10 +50,20 @@ The app also does things the model can't skip:
   approve → execute → verify (the app runs the criteria and offers a rollback) → report. Fresh-context
   reviews check the diagnosis and the plan.
 - **Learning without retraining:** playbooks from solved problems, topic knowledge with sources, and rules
-  about her own mistakes that you approve.
+  about her own mistakes that you approve. With the search helpers (menu `u`, about 1 GB, run on the CPU) she
+  finds them by meaning, not just by matching words.
 - **Change journal and `/undo`.** Every file Lain changes is backed up first. For commands, the undo is
   worked out from the real state before they run. `/changes` lists the changes and `/undo` rolls them back.
 - **Automatic checks** after each edit: Python, JSON, shell, PowerShell, systemd units, sudoers, sshd, fstab, sysctl and more.
+  With the code tools installed (menu `u`), Python edits are also checked for real bugs (undefined names,
+  [ruff](https://github.com/astral-sh/ruff)) and shell scripts with [ShellCheck](https://www.shellcheck.net).
+- **Inputs bigger than her memory**: `deep_read` answers questions about huge logs, whole projects or long
+  documents by reading them part by part, each part in a fresh context, then combining the findings with
+  file:line references.
+- **Code search by shape** with [ast-grep](https://ast-grep.github.io): every call or definition of a form,
+  across line breaks, without hits in comments or strings.
+- **Faster replies with MTP**: models that carry their own multi-token prediction heads (Qwen3.8-27B) draft
+  several tokens at once. Lain switches it on by itself and falls back if the engine can't load it.
 - **Memory** in the vault: how each computer is set up and your preferences, carried into the next session.
 - **Offline docs**: man pages, `--help`, and downloadable libraries (Arch Wiki, DevDocs, Stack Exchange,
   Wikipedia) through [Kiwix](https://kiwix.org).
@@ -156,7 +166,7 @@ See `LainAI/README.txt` on the drive for menus and chat commands.
 
 The current version is in [`VERSION`](VERSION), and the changes are listed in [`CHANGELOG.md`](CHANGELOG.md).
 In Lain's menu, `u` checks this repository's latest GitHub release and offers to install it. It also
-checks for newer models, the llama.cpp engine and `age`. Your vault, models, quotes and splash art are kept.
+checks for newer models, the llama.cpp engine and `age`, and offers the optional code tools and search helpers. Your vault, models, quotes and splash art are kept.
 
 ## Privacy & security
 
@@ -180,7 +190,10 @@ Lain AI bundles or downloads the following. Each keeps its own license:
 [age](https://github.com/FiloSottile/age) (BSD-3-Clause),
 [python-build-standalone](https://github.com/astral-sh/python-build-standalone) (Python license),
 the [EFF long wordlist](https://www.eff.org/dice) (CC BY 3.0) for passphrases,
-[kiwix-tools](https://github.com/kiwix/kiwix-tools) (GPL-3.0) for the offline library. Library content keeps
+[kiwix-tools](https://github.com/kiwix/kiwix-tools) (GPL-3.0) for the offline library,
+[ast-grep](https://github.com/ast-grep/ast-grep) (MIT), [ruff](https://github.com/astral-sh/ruff) (MIT) and
+[ShellCheck](https://github.com/koalaman/shellcheck) (GPL-3.0) as code tools. Library content keeps
 its own license (Wikipedia and Stack Exchange: CC BY-SA; Arch Wiki: GFDL; DevDocs: per project).
-The models come from their Hugging Face pages (Qwen, Gemma, FLUX, Z-Image and others, listed in `models.conf` / `images.conf`).
+The models come from their Hugging Face pages (Qwen, Gemma, FLUX, Z-Image and others, listed in `models.conf` / `images.conf`;
+the search helpers EmbeddingGemma-300M and Qwen3-Reranker-0.6B in `app/lainlib/retrieval.py`).
 Check each model's license before using it commercially.

@@ -132,13 +132,48 @@ def check(path, text=None, hint=None):
     return None, ""
 
 
+RUFF_BUGS = "E9,F63,F7,F82,F811"     # syntax errors, bad comparisons, misplaced statements, undefined names, redefinitions
+
+
+def lint(path):
+    """Likely bugs a syntax check can't see (drive code tools, see codetools.py): undefined names in Python,
+    shell mistakes. Advice for the model, never a reason to reject an edit. "" when clean or not checkable."""
+    from . import codetools
+    low = path.lower()
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            bang = _shebang(f.read(200))
+    except OSError:
+        return ""
+    if low.endswith((".py", ".pyw")) or re.search(r"python", bang):
+        exe = codetools.find("ruff")
+        if exe:
+            code, out = _run([exe, "check", "--isolated", "--no-cache", "--select", RUFF_BUGS,
+                              "--output-format", "concise", path], timeout=30)
+            if code == 1:
+                hits = [l for l in out.splitlines() if re.match(r".+:\d+:\d+: [A-Z]+\d+", l)]
+                return "\n".join(hits[:8]) + ("\n... %d more" % (len(hits) - 8) if len(hits) > 8 else "")
+    elif low.endswith((".sh", ".bash")) or re.search(r"\b(ba)?sh\b", bang):
+        exe = codetools.find("shellcheck")
+        if exe:
+            code, out = _run([exe, "-f", "gcc", "-S", "warning", "-e", "SC1091,SC2154", path], timeout=30)
+            if code == 1:
+                hits = [l for l in out.splitlines() if l.strip()]
+                return "\n".join(hits[:8]) + ("\n... %d more" % (len(hits) - 8) if len(hits) > 8 else "")
+    return ""
+
+
 def check_note(path, text=None):
     """One line (or a few) for the tool result, or "" when there's nothing to check."""
     ok, msg = check(path, text)
+    found = lint(path) if ok is not False else ""
+    if found:
+        found = ("\n[auto-lint - likely bugs (each line: file:line:col rule message). Fix the real ones now; say why "
+                 "if one is intended]\n" + found)
     if ok is None:
-        return ""
+        return found
     if ok:
-        return "\n[auto-check: %s]" % msg
+        return "\n[auto-check: %s]" % msg + found
     return ("\n[auto-check FAILED: %s]\nThe file is now broken. Fix this before doing anything else (or undo the "
             "change)." % msg)
 

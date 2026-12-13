@@ -14,7 +14,7 @@ import textwrap
 import threading
 import time
 
-from . import ui, web, checks, systools, devtools, documents
+from . import ui, web, checks, systools, devtools, documents, deepread, codetools
 
 IS_WIN = os.name == "nt"
 MAX_RESULT = 16000
@@ -274,6 +274,72 @@ ENGINE_KILL_REFUSAL = (
     "program, don't run it yourself: give them the exact command to run after they close Lain (/quit), and stop.")
 
 
+def _locate(text, old):
+    """Find old_text in a file. Exact first; then line by line ignoring trailing spaces and CRLF/LF differences
+    (indentation still has to match). Returns (the exact text in the file, count) or (None, 0)."""
+    n = text.count(old)
+    if n or not old.strip():
+        return (old, n) if n else (None, 0)
+    want = [l.rstrip() for l in old.replace("\r\n", "\n").split("\n")]
+    while want and not want[0]:
+        want.pop(0)
+    while want and not want[-1]:
+        want.pop()
+    if not want:
+        return None, 0
+    lines = text.split("\n")
+    flat = [l.rstrip() for l in lines]
+    hits = [i for i in range(len(lines) - len(want) + 1) if flat[i:i + len(want)] == want]
+    if not hits:
+        return None, 0
+    i = hits[0]
+    return "\n".join(lines[i:i + len(want)]), len(hits)
+
+
+def _closest(text, old, path):
+    """For a failed edit: show the lines of the file that look most like old_text, so the next try copies them."""
+    lines, want = text.split("\n"), [l for l in old.strip("\n").split("\n")]
+    if not want or not lines:
+        return ""
+    k = len(want)
+    first = want[0].strip()
+    best, at = 0.0, -1
+    for i in range(max(1, len(lines) - k + 1)):
+        if first and difflib.SequenceMatcher(None, first, lines[i].strip()).quick_ratio() < 0.5:
+            continue
+        r = difflib.SequenceMatcher(None, "\n".join(want), "\n".join(lines[i:i + k])).ratio()
+        if r > best:
+            best, at = r, i
+    if at < 0 or best < 0.5:
+        return " Read the file (read_file with offset) and copy the text exactly - don't retype it from memory."
+    shown = "\n".join("%5d  %s" % (at + j + 1, l) for j, l in enumerate(lines[at:at + k]))
+    return (" The closest text in %s is at lines %d-%d (%.0f%% alike) - if that's the spot, copy it exactly as "
+            "old_text (without the line numbers):\n%s" % (path, at + 1, at + k, best * 100, shown))
+
+
+def _stray_background(command):
+    """A process started with a trailing '&' that isn't bounded by timeout: it outlives the command. Returns the
+    command that would be left running, or ''. ('2>&1', '&&' and '&>' are not background.)"""
+    command = re.sub(r"'[^']*'|\"(?:\\.|[^\"\\])*\"", lambda q: "_" * len(q.group(0)), command)   # & in quotes/URLs
+    for m in re.finditer(r"(?<![&>|])&(?![&>])", command):
+        start = max(command.rfind(sep, 0, m.start()) for sep in ("\n", ";", "&&", "||", "(", "{"))
+        seg = command[start + 1:m.start()].lstrip("&|").strip()
+        if not seg or seg.startswith(("timeout ", "nohup timeout ")) or re.match(r"^\(?\s*sleep\b", seg):
+            continue
+        return seg
+    return ""
+
+
+def _self_matching_kill(command):
+    """pkill -f PATTERN run through a shell kills that shell too: its own command line contains PATTERN.
+    (The usual trick '[p]attern' doesn't match itself.) Returns the pattern, or ''."""
+    for m in re.finditer(r"\bpkill\b[^\n;|&]*?\s-\w*f\w*\s+(?:(['\"])(.+?)\1|(\S+))", command):
+        pat = m.group(2) or m.group(3) or ""
+        if pat and "[" not in pat:
+            return pat
+    return ""
+
+
 _HEREDOC_FILE = re.compile(r"\b(cat|tee)\b[^\n|;&]*(>\s*[^\s<>&|;]+[^\n|;&]*<<|<<-?\s*['\"]?\w+['\"]?[^\n]*?(>\s*[^\s&]|\btee\s+\S))")
 
 
@@ -313,6 +379,7 @@ class Tools:
         self.knowledge = None      # knowledge.Knowledge: playbooks, topic facts, approved lessons (vault)
         self.escalate = None       # agent callback: a plain request tried to change something -> start a change task
         self.image_gen = None      # agent callback: draw pictures with Lain's own image models (pauses the chat model)
+        self.deep_reader = None    # agent callback: read a text bigger than the context in fresh-context parts
 
     # ------------------------------------------------------------------ schemas
     def schemas(self):
@@ -364,6 +431,33 @@ class Tools:
                     "Optionally limit to file names matching a glob such as *.py.",
                     {"pattern": {"type": "string"}, "path": {"type": "string"}, "glob": {"type": "string"},
                      "max_results": {"type": "integer"}}, ["pattern"]),
+            _schema("deep_read", "Answer a question about text far too big to read yourself: a huge log, a whole "
+                    "folder or project, a long document, or a long command output. The app cuts it into parts, reads "
+                    "each part with a fresh context, keeps only what bears on the question (with file:line labels and "
+                    "exact quotes) and combines it into one answer. Slow (about one model call per part) but nothing "
+                    "is skipped - use it instead of reading big things page by page or guessing from a grep. Ask a "
+                    "specific question.",
+                    {"question": {"type": "string", "description": "what to find out, e.g. 'when do the USB resets start "
+                                  "and what happens right before each one?'"},
+                     "path": {"type": "string", "description": "a file or folder to read"},
+                     "command": {"type": "string", "description": "or: a read-only command whose whole output is read "
+                                 "(e.g. journalctl -b -1 --no-pager)"},
+                     "glob": {"type": "string", "description": "only files whose name matches, e.g. *.py (folders)"},
+                     "max_parts": {"type": "integer", "description": "most parts to read (default 24)"}},
+                    ["question"]),
+        ] + ([
+            _schema("code_search", "Find code by its SHAPE, not its text (ast-grep): every call, definition or "
+                    "statement of a form, whatever the spacing, line breaks or argument names. Write the pattern as "
+                    "code in the file's language with wildcards: $X matches one expression/name, $$$ matches any "
+                    "number of arguments/statements. Examples: 'requests.get($URL, $$$)' (calls without timeout "
+                    "are easy to spot), 'def $F($$$): $$$' (Python functions), 'console.log($$$)', "
+                    "'if err != nil { return $E }', 'open($P, \"w\")'. Better than search_files for code: no false "
+                    "hits in comments/strings, and multi-line calls are found.",
+                    {"pattern": {"type": "string"}, "lang": {"type": "string", "description": "python, javascript, "
+                     "typescript, tsx, rust, go, c, cpp, java, csharp, bash, ruby, php, lua, kotlin, swift, html, css, json, yaml"},
+                     "path": {"type": "string", "description": "file or folder (default: working directory)"},
+                     "max_results": {"type": "integer"}}, ["pattern", "lang"]),
+        ] if codetools.find("ast-grep") else []) + [
             _schema("system_info", "Details about this computer: OS, CPU, RAM, GPU, disks, user, working directory.", {}),
             _schema("service_health", "What's supposed to run but isn't: failed services, services set to start at "
                     "boot/login that are NOT running (and whether they started at all), and this boot's warnings from "
@@ -799,6 +893,19 @@ class Tools:
         if _HEREDOC_FILE.search(command):
             return ("Not run: write files with write_file (or edit_file), not with a heredoc in the shell - those show "
                     "the user a diff, keep a backup for undo and check the syntax.")
+        if not IS_WIN:
+            stray = _stray_background(command)
+            if stray:
+                return ("Not run: '%s &' starts a process that keeps running after this command ends - nobody tracks "
+                        "or stops it (test copies pile up). To look at a program for a few seconds, bound it: "
+                        "'timeout 10 PROGRAM & sleep 4; <your check>' - it ends by itself. For long-running work use "
+                        "run_command with background=true, then job_status / job_stop." % stray[:80])
+            self_kill = _self_matching_kill(command)
+            if self_kill:
+                return ("Not run: pkill -f '%s' also matches the shell running this command (its command line "
+                        "contains that text), so it kills its own command. Kill by PID instead (list them with "
+                        "pgrep -af '[%s]%s'), or stop a background job with job_stop." % (
+                            self_kill, self_kill[0], self_kill[1:]))
         if self.escalate and not (self.flow and self.flow.active()) and CHANGES.search(command):
             stop = self.escalate("run: " + command.strip().splitlines()[-1][:120])
             if stop:
@@ -1073,9 +1180,10 @@ class Tools:
         if locked:
             return locked
         text = open(p, encoding="utf-8", errors="replace").read()
-        n = text.count(old_text)
+        found, n = _locate(text, old_text)
         if n == 0:
-            return "Error: old_text not found in %s. Read the file and copy the text exactly." % p
+            return "Error: old_text not found in %s.%s" % (p, _closest(text, old_text, p))
+        old_text = found
         if n > 1 and not replace_all:
             return "Error: old_text appears %d times in %s. Add surrounding lines to make it unique, or set replace_all." % (n, p)
         new = text.replace(old_text, new_text) if replace_all else text.replace(old_text, new_text, 1)
@@ -1123,9 +1231,13 @@ class Tools:
     def _check(self, p, text=None):
         """Automatic syntax/config check after a change (the app's, not the model's)."""
         note = checks.check_note(p, text)
-        if note:
-            ok = "FAILED" not in note
-            ui.out("    " + (ui.OK + "✓ " if ok else ui.RED + "✗ ") + note.strip().split("\n")[0].strip("[]") + ui.R)
+        head, _, lint = note.partition("\n[auto-lint")
+        if head.strip():
+            ok = "FAILED" not in head
+            ui.out("    " + (ui.OK + "✓ " if ok else ui.RED + "✗ ") + head.strip().split("\n")[0].strip("[]") + ui.R)
+        if lint:
+            n = len(lint.strip().splitlines()) - 1
+            ui.out("    " + ui.WARN + "! lint: %d possible bug%s" % (n, "s" if n != 1 else "") + ui.R)
         return note
 
     def t_multi_edit(self, path, edits):
@@ -1140,12 +1252,13 @@ class Tools:
         for i, e in enumerate(edits, 1):
             if not isinstance(e, dict) or "old_text" not in e or "new_text" not in e:
                 return "Error: edit %d needs old_text and new_text." % i
-            n = new.count(e["old_text"])
+            old, n = _locate(new, e["old_text"])
             if n == 0:
-                return "Error: edit %d: old_text not found (after applying the edits before it). Nothing was changed." % i
+                return ("Error: edit %d: old_text not found (after applying the edits before it). Nothing was changed.%s"
+                        % (i, _closest(new, e["old_text"], p)))
             if n > 1 and not e.get("replace_all"):
                 return "Error: edit %d: old_text appears %d times - add context or set replace_all. Nothing was changed." % (i, n)
-            new = new.replace(e["old_text"], e["new_text"]) if e.get("replace_all") else new.replace(e["old_text"], e["new_text"], 1)
+            new = new.replace(old, e["new_text"]) if e.get("replace_all") else new.replace(old, e["new_text"], 1)
         broken = self._would_break(p, text, new)
         if broken:
             return broken
@@ -1227,6 +1340,74 @@ class Tools:
                 if scanned == 0 and glob else
                 " The pattern is a case-sensitive regex: try (?i) for any case, a shorter word, or a wider path/filter.")
         return "No matches (%d files scanned)." % scanned + hint
+
+    def t_deep_read(self, question, path="", command="", glob="", max_parts=24):
+        if not self.deep_reader:
+            return "Error: deep_read isn't available right now."
+        if bool(path) == bool(command):
+            return "Error: give either path or command."
+        try:
+            max_parts = max(1, min(int(max_parts or 24), 80))
+        except (TypeError, ValueError):
+            max_parts = 24
+        if command:
+            if CHANGES.search(command) or kills_engine(command, self.engine_pid):
+                return "Not run: deep_read only takes read-only commands. Use run_command for anything that changes things."
+            ok, why = self._approve("read the output of", self._touches_self(command=command), risk_of(command, writes=False))
+            if not ok:
+                return "The user declined to run this command." + (" They said: " + why if why else "")
+            try:
+                with ui.Spinner("running the command"):
+                    r = subprocess.run(command, shell=True, cwd=self.cwd, capture_output=True, timeout=600,
+                                       stdin=subprocess.DEVNULL, **({"executable": "/bin/bash"} if not IS_WIN else {}))
+            except subprocess.TimeoutExpired:
+                return "Error: the command took over 10 minutes. Narrow it (a time range, a unit, head)."
+            text = (r.stdout + (b"\n" + r.stderr if r.stderr.strip() else b"")).decode("utf-8", "replace")
+            items = [("out", text)]
+        else:
+            root = self.path(path)
+            if not os.path.exists(root):
+                return "Error: %s doesn't exist." % root
+            items = deepread.gather_paths(root, glob or "")
+        lines = deepread.number(items)
+        unread = [l for l, t in items if t is None]
+        res = self.deep_reader(question, lines, max_parts)
+        if unread:
+            res += "\n(%d files not read - over the size budget: %s%s)" % (
+                len(unread), ", ".join(unread[:8]), "..." if len(unread) > 8 else "")
+        return res
+
+    def t_code_search(self, pattern, lang, path=".", max_results=60):
+        exe = codetools.find("ast-grep")
+        if not exe:
+            return "Error: code_search isn't installed (menu u installs the code tools). Use search_files."
+        root = self.path(path)
+        max_results = max(1, min(int(max_results or 60), 300))
+        try:
+            r = subprocess.run([exe, "run", "--pattern", pattern, "--lang", lang, "--json=stream", root],
+                               capture_output=True, timeout=120, stdin=subprocess.DEVNULL)
+        except subprocess.TimeoutExpired:
+            return "Error: the search took over 2 minutes - narrow the path."
+        err = r.stderr.decode("utf-8", "replace").strip()
+        hits, n = [], 0
+        for line in r.stdout.decode("utf-8", "replace").splitlines():
+            try:
+                m = json.loads(line)
+            except ValueError:
+                continue
+            n += 1
+            if len(hits) < max_results:
+                f = os.path.relpath(m.get("file", ""), root if os.path.isdir(root) else os.path.dirname(root))
+                st = m.get("range", {}).get("start", {})
+                text = " ".join((m.get("text") or "").split())
+                hits.append("%s:%d: %s" % (f, st.get("line", 0) + 1, text[:240]))
+        ui.out("    " + ui.DIM + "└ %d matches" % n + ui.R)
+        if hits:
+            return "\n".join(hits) + ("\n... %d more (narrow the path or pattern)" % (n - len(hits)) if n > len(hits) else "")
+        if r.returncode not in (0, 1) or err:
+            return "Error: %s" % (err[:600] or "ast-grep exit code %d" % r.returncode)
+        return ("No matches. The pattern must be valid %s code (an expression or statement), with $X for one node and "
+                "$$$ for many - e.g. call patterns need the parentheses: 'foo($$$)'." % lang)
 
     def t_system_info(self):
         h = self.hw

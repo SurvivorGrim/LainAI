@@ -5,6 +5,71 @@ The version lives in the `VERSION` file. When `VERSION` on the `main` branch is 
 Lain offers the update at start-up (and in menu `u`), showing the short summary at the top of that
 version's section below.
 
+## 2.1.0 (2026-12-13)
+
+Lain reads things bigger than her memory, searches code by shape, finds what she learned by meaning, and
+answers faster on models that can draft ahead.
+
+- **deep_read: inputs bigger than the context.** Ask about a huge log, a whole project folder, a long document
+  or a long command output: the app cuts it into parts, Lain reads each part in a fresh context and keeps only
+  what bears on the question (with file:line labels and exact quotes), then the notes are combined into one
+  answer. Nothing is skipped, and the conversation only gets the result.
+- **code_search: find code by its shape** (ast-grep). Every call or definition of a form, whatever the line
+  breaks or names, without false hits in comments or strings.
+- **Bug checks after edits.** Besides the syntax check, Python edits are checked for undefined names and
+  similar real bugs (ruff), and shell scripts with ShellCheck. The findings go to Lain as advice; they never
+  block an edit.
+- **Code tools in menu u.** ast-grep, ruff and ShellCheck are pinned, checksum-verified official releases for
+  Linux and Windows, installed on the drive (about 60 MB). Without them everything works as before.
+- **Search by meaning.** With the optional search helpers (menu u, about 1 GB, they run on the CPU so the
+  graphics card stays with the chat model), playbooks, topic knowledge and lessons are found by what they mean,
+  and every candidate is checked by a reranker, so a past problem described in other words is still found and
+  unrelated notes stay out.
+- **Faster replies with MTP.** When a model carries its own multi-token prediction heads (Qwen3.8-27B does),
+  the engine drafts several tokens at once. Lain checks the model file and switches it on by itself; if the
+  engine can't load with it, she starts again without it. An empty file `data/no-mtp` switches it off.
+
+## 2.0.7 (2026-12-11)
+
+Lain breaks out of her own loops, notices when a fix didn't take, and knows when there's a screen to check.
+
+- **Loops are broken by the app, not by you.** When Lain asks for a look-up the app already refused to re-run, the
+  app now stops and makes her step back without tools: what do the results say, which assumption could be wrong,
+  what different step tests it. Before, she could ask for the same `find` eight times in a row until you stepped in.
+- **No more rewording the same web search.** A search that's mostly the same words as an earlier one in the request
+  is refused, with a nudge to test directly instead. After six searches without a change, she steps back.
+- **"It's still broken" means re-check the causes.** During execute/verify, a message like "still fullscreen" tells
+  Lain to re-check every cause she found earlier and prove the code she changed actually runs (an edit in a branch
+  that never runs changes nothing) before editing again. She's also told not to change values you specified (a
+  window size, a name, a path) to work around a problem.
+- **Tool calls written as text.** When the model types a tool call into its reply instead of making it, the app
+  turns it into a real call, or (in replies without tools) removes it and notes that it did NOT run. Before, it
+  stayed in the history looking done, and Lain built on an edit that never happened.
+- **Knows about the screen.** The environment now says whether there's a graphical desktop (and on Wayland, that
+  SDL/pygame windows open under XWayland) and how to check a window's size and fullscreen state. Coding mode checks
+  GUI programs it starts instead of calling the machine headless.
+- **/undo covers `sed -i 's|a|b|' file`.** Commands were split at `|` and `;` even inside quotes, so a sed using `|`
+  as its delimiter lost track of the file and it wasn't backed up. Commands are now split quote-aware.
+- **edit_file is easier to get right.** Trailing spaces and CRLF/LF differences no longer make an edit fail
+  (indentation still has to match). When old_text isn't found, the error shows the closest lines in the file to
+  copy, so she doesn't fall back to sed.
+- **Context summaries don't carry stale requests.** A short request plus the app's long phase note was mistaken for
+  pasted material and kept word for word in later summaries, including in an unrelated task. Only what you typed
+  counts now.
+- **"Pi 5" is not a pick.** After a report, a number only counts as choosing a finding when it stands alone or
+  follows a picking word ("do 1 and 3", "items 2, 4", "all but 2"). "treat this as if it will run on a pi 5" used to
+  tell Lain to do only finding 5 - the one she had marked skip.
+- **Performance tasks start with a measurement.** When you call something slow, Lain is told to measure first (frame
+  rate, time per operation, CPU) and find where the time goes. A plan without a criterion that measures the same
+  number again is sent back.
+- **"Same look" gets your eyes on it.** When you say it should look the same (aesthetic, animation, appearance), a
+  plan needs an `ask:` check where you confirm the look.
+- **No more stray test copies.** `PROGRAM &` without a time limit is refused (it kept running after the command and
+  copies piled up); `timeout 10 PROGRAM & sleep 4; <check>` or a background job is the way. `pkill -f PATTERN` is
+  refused because it also kills the shell running it - kill by PID or use job_stop.
+- **Coding mode:** use the project's own virtualenv, never guess a setting or function name (find it), and a check only
+  counts if its output could have come out differently.
+
 ## 2.0.6 (2026-12-10)
 
 Lain can no longer shut down her own engine mid-task.

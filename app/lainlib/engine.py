@@ -79,6 +79,51 @@ _DEV = re.compile(r"Device \d+: ([^,]+), compute capability")
 _ERR = re.compile(r"error|failed|out of memory|unable to|cannot", re.I)
 
 
+MTP_MIN_BUILD = 9235      # llama.cpp release with working MTP drafting (draft-mtp, --spec-draft-n-max)
+NO_MTP_FILE = os.path.join("data", "no-mtp")   # create this file on the drive to switch MTP drafting off
+
+
+def gguf_has_mtp(path):
+    """Does this GGUF carry MTP (multi-token prediction) heads? Reads only the metadata at the start of the file:
+    the '<arch>.nextn_predict_layers' key comes before the (big) tokenizer arrays."""
+    import struct
+    sizes = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+    try:
+        with open(path, "rb") as f:
+            if f.read(4) != b"GGUF":
+                return False
+            f.read(4 + 8)                                     # version, tensor count
+            (n_kv,) = struct.unpack("<Q", f.read(8))
+
+            def string():
+                (n,) = struct.unpack("<Q", f.read(8))
+                return f.read(n)
+
+            def skip(t):
+                if t == 8:
+                    string()
+                elif t == 9:
+                    et, cnt = struct.unpack("<IQ", f.read(12))
+                    if et == 8:
+                        for _ in range(cnt):
+                            string()
+                    else:
+                        f.seek(sizes[et] * cnt, 1)
+                else:
+                    f.seek(sizes[t], 1)
+            for _ in range(min(n_kv, 4096)):
+                key = string().decode("utf-8", "replace")
+                (t,) = struct.unpack("<I", f.read(4))
+                if key.startswith("tokenizer."):
+                    return False                              # past the model's own settings
+                if key.endswith(".nextn_predict_layers") and t in (4, 5):
+                    return struct.unpack("<I" if t == 4 else "<i", f.read(4))[0] > 0
+                skip(t)
+    except (OSError, struct.error, KeyError):
+        pass
+    return False
+
+
 class Engine:
     def __init__(self, root, engine_name, scratch):
         self.root = root
@@ -109,6 +154,7 @@ class Engine:
         return cp
 
     def start(self, model_path, sampling, ctx=32768, mmproj=""):
+        self.mtp = self.mtp_ok(model_path) if not hasattr(self, "_mtp_failed") else False
         args = [self.exe, "-m", model_path, "-c", str(ctx),
                 "--host", "127.0.0.1", "--port", str(self.port), "--api-key", self.key,
                 "--no-webui",                    # terminal only
@@ -119,6 +165,8 @@ class Engine:
                 "--reasoning-format", "deepseek"] + list(sampling)
         if mmproj:
             args += ["--mmproj", mmproj]         # vision add-on: lets the model see images
+        if self.mtp:
+            args += ["--spec-type", "draft-mtp"]   # the model's own MTP heads draft tokens ahead: faster replies
         env = dict(os.environ)
         if not IS_WIN:
             env["LD_LIBRARY_PATH"] = self.dir + os.pathsep + env.get("LD_LIBRARY_PATH", "")
@@ -129,6 +177,13 @@ class Engine:
         self.model_size = os.path.getsize(model_path)
         self.model_size += os.path.getsize(mmproj) if mmproj else 0
         self.sampling, self.ctx, self.mmproj = list(sampling), ctx, mmproj
+
+    def mtp_ok(self, model_path):
+        """MTP drafting when the model has the heads, the engine is new enough and the drive hasn't switched it off."""
+        if os.path.exists(os.path.join(self.root, NO_MTP_FILE)):
+            return False
+        m = re.fullmatch(r"b(\d+)", self.version or "")
+        return bool(m and int(m.group(1)) >= MTP_MIN_BUILD) and gguf_has_mtp(model_path)
 
     def alive(self):
         return bool(self.proc) and self.proc.poll() is None
@@ -218,6 +273,11 @@ class Engine:
                 sp.__exit__(None, None, None)
             elif not reading_done:
                 ui.out("\n\033[2K", end="")
+        if self.proc.poll() is not None and getattr(self, "mtp", False):
+            ui.say("The engine stopped while loading with MTP drafting on - trying again without it.")
+            self._mtp_failed = True
+            self.start(self.model_path, self.sampling, self.ctx, self.mmproj)
+            return self.wait_ready(label)
         if self.proc.poll() is not None:
             ui.red("The engine stopped while loading. Last log lines:")
             tail = open(self.log_path, encoding="utf-8", errors="replace").read().splitlines()[-15:]

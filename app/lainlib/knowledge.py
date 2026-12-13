@@ -6,7 +6,8 @@
   lessons    - rules about Lain's OWN mistakes ("SDK objects are snapshots"), only active once the user
                approves them; loaded only when relevant to the task.
 
-Everything is searched with a small pure-Python BM25 index (offline, no dependencies)."""
+Everything is searched with a small pure-Python BM25 index (offline, no dependencies); with the search helper
+models on the drive (retrieval.py) also by meaning, and every candidate is checked by a reranker."""
 import datetime
 import json
 import math
@@ -81,6 +82,7 @@ class Knowledge:
         os.makedirs(self.kdir, exist_ok=True)
         self.pb_file = os.path.join(store_dir, "playbooks.json")
         self.lessons_file = os.path.join(store_dir, "lessons.json")
+        self.retriever = None      # retrieval.Retriever: search by meaning (optional; keyword search without it)
 
     # ------------------------------------------------------------------ storage helpers
     def _load(self, path):
@@ -95,6 +97,15 @@ class Knowledge:
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=1)
         os.replace(tmp, path)
+
+    def _rank(self, query, docs, k, kw_hits, kind="task"):
+        """Indexes of docs that match query, best first: by meaning + reranker when available, else kw_hits()."""
+        if self.retriever and self.retriever.available():
+            try:
+                return self.retriever.rank(query, docs, BM25(docs).scores(query), k, kw_hits, kind)
+            except Exception:
+                pass
+        return kw_hits()
 
     # ------------------------------------------------------------------ playbooks
     def add_playbook(self, pb):
@@ -134,10 +145,13 @@ class Knowledge:
             return []
         docs = [" ".join(str(p.get(x, "")) for x in ("title", "symptom", "cause", "fix")) + " " + " ".join(p.get("tags", []))
                 for p in pbs]
-        sc = BM25(docs).scores(query)
-        order = sorted(range(len(pbs)), key=lambda i: -sc[i])
-        # BM25 scores are tiny in a small collection, so also require real word overlap with the task
-        hits = [pbs[i] for i in order[:k] if sc[i] > 0 and overlap(query, docs[i]) >= 2]
+
+        def kw():
+            sc = BM25(docs).scores(query)
+            order = sorted(range(len(pbs)), key=lambda i: -sc[i])
+            # BM25 scores are tiny in a small collection, so also require real word overlap with the task
+            return [i for i in order[:k] if sc[i] > 0 and overlap(query, docs[i]) >= 2]
+        hits = [pbs[i] for i in self._rank(query, docs, k, kw, "problem")]
         if hits:
             for p in hits:
                 p["used"] = p.get("used", 0) + 1
@@ -182,9 +196,13 @@ class Knowledge:
                     lines.append((t, l.strip()))
         if not lines:
             return []
-        sc = BM25([t + " " + l for t, l in lines]).scores(query)
-        order = sorted(range(len(lines)), key=lambda i: -sc[i])
-        return [lines[i] for i in order[:k] if sc[i] > 0 and overlap(query, lines[i][0] + " " + lines[i][1]) >= 2]
+        docs = [t + " " + l for t, l in lines]
+
+        def kw():
+            sc = BM25(docs).scores(query)
+            order = sorted(range(len(lines)), key=lambda i: -sc[i])
+            return [i for i in order[:k] if sc[i] > 0 and overlap(query, docs[i]) >= 2]
+        return [lines[i] for i in self._rank(query, docs, k, kw)]
 
     # ------------------------------------------------------------------ lessons (need the user's approval)
     def propose_lesson(self, rule, why, tags=()):
@@ -208,9 +226,13 @@ class Knowledge:
         ap = self.lessons()
         if not ap:
             return []
-        sc = BM25([l["rule"] + " " + l.get("why", "") + " " + " ".join(l.get("tags", [])) for _, l in ap]).scores(query)
-        order = sorted(range(len(ap)), key=lambda i: -sc[i])
-        hits = [ap[i][1]["rule"] for i in order[:k] if sc[i] > 0 and overlap(query, ap[i][1]["rule"] + " " + " ".join(ap[i][1].get("tags", []))) >= 1]
+        docs = [l["rule"] + " " + l.get("why", "") + " " + " ".join(l.get("tags", [])) for _, l in ap]
+
+        def kw():
+            sc = BM25(docs).scores(query)
+            order = sorted(range(len(ap)), key=lambda i: -sc[i])
+            return [i for i in order[:k] if sc[i] > 0 and overlap(query, ap[i][1]["rule"] + " " + " ".join(ap[i][1].get("tags", []))) >= 1]
+        hits = [ap[i][1]["rule"] for i in self._rank(query, docs, k, kw)]
         # lessons without tags are general: always include up to 3 of them
         general = [l["rule"] for _, l in ap if not l.get("tags")][:3]
         return list(dict.fromkeys(hits + general))[:k + 3]

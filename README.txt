@@ -110,11 +110,16 @@ Privacy & security
     silent when offline) and asks: update now / not now / skip this version. To switch the check
     off, create an empty file LainAI/data/no-update-check.
   - Menu "u" checks for updates: a new Lain release on GitHub (github.com/SurvivorGrim/LainAI),
-    models, engine and age (checksum-verified). Version: LainAI/VERSION.
+    models, engine and age (checksum-verified). Version: LainAI/VERSION. It also offers two optional
+    extras: code tools (ast-grep, ruff, shellcheck: code search by shape, bug checks after edits) and
+    search helpers (two small CPU models: Lain finds her playbooks and notes by meaning).
+  - MTP: models with their own multi-token prediction heads draft ahead for faster replies. To
+    switch it off, create an empty file LainAI/data/no-mtp.
 
 Layout
   app/        Lain itself (Python)          runtime/   portable Python (linux, win)
-  engine/     llama.cpp builds              bin/       age (encryption)
+  engine/     llama.cpp builds              bin/       age (encryption), tools/ (code tools)
   models/     AI models + SHA256SUMS        data/      wordlists for passphrases
+              helpers/ (search helpers)
   library/    offline docs (.zim)           engine/kiwix/  kiwix-serve (linux, win)
   art/splash.txt, quotes.txt                customize freely

@@ -44,29 +44,58 @@ def _tree_size(p, limit):
     return total
 
 
-_SPLIT = re.compile(r"\s*(?:&&|\|\||;|\n)\s*")
 _REDIR = re.compile(r"(?<![<>&\d])(?:\d?)>>?\s*(?!&)([^\s;&|<>]+)")
+
+
+def _split_shell(command):
+    """Split a shell line at ; && || | and newlines - but not inside quotes. (sed 's|a|b|' file uses | as its
+    delimiter, and python -c "..." spans lines: splitting those lost the file being changed.)"""
+    parts, cur, q, i, s = [], [], None, 0, command or ""
+    while i < len(s):
+        c = s[i]
+        if q:
+            cur.append(c)
+            if c == "\\" and q == '"' and i + 1 < len(s):
+                cur.append(s[i + 1])
+                i += 1
+            elif c == q:
+                q = None
+        elif c in "'\"":
+            q = c
+            cur.append(c)
+        elif c == "\\" and i + 1 < len(s):
+            cur.append(s[i:i + 2])
+            i += 1
+        elif c in ";\n|" or s.startswith("&&", i):
+            parts.append("".join(cur))
+            cur = []
+            if s.startswith(("&&", "||"), i):
+                i += 1
+        else:
+            cur.append(c)
+        i += 1
+    parts.append("".join(cur))
+    return parts
 
 
 def segments(command):
     """Split a shell line into simple commands: (tokens without sudo/env, used_sudo, raw text)."""
     out = []
-    for raw in _SPLIT.split(command or ""):
-        for part in raw.split("|"):
-            part = part.strip()
-            if not part:
-                continue
-            try:
-                toks = shlex.split(_REDIR.sub(" ", part), comments=True)
-            except ValueError:
-                toks = part.split()
-            sudo = False
-            while toks and (toks[0] in ("sudo", "doas", "env", "nice", "command", "time", "stdbuf") or
-                            re.match(r"^\w+=", toks[0]) or (sudo and toks[0].startswith("-"))):
-                if toks[0] in ("sudo", "doas"):
-                    sudo = True
-                toks = toks[1:]
-            out.append((toks, sudo, part))
+    for part in _split_shell(command):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            toks = shlex.split(_REDIR.sub(" ", part), comments=True)
+        except ValueError:
+            toks = part.split()
+        sudo = False
+        while toks and (toks[0] in ("sudo", "doas", "env", "nice", "command", "time", "stdbuf") or
+                        re.match(r"^\w+=", toks[0]) or (sudo and toks[0].startswith("-"))):
+            if toks[0] in ("sudo", "doas"):
+                sudo = True
+            toks = toks[1:]
+        out.append((toks, sudo, part))
     return out
 
 
